@@ -1,9 +1,11 @@
 import type { ReactNode } from 'react';
-import { Navigate } from 'react-router-dom';
+import { Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 
 export default function ProtectedRoute({ children }: { children: ReactNode }) {
-  const { firebaseUser, profile, needsOnboarding, loading } = useAuth();
+  const location = useLocation();
+  const { firebaseUser, profile, needsOnboarding, deactivatedInfo, loading } = useAuth();
+  const from = `${location.pathname}${location.search}`;
 
   if (loading) {
     return (
@@ -18,12 +20,15 @@ export default function ProtectedRoute({ children }: { children: ReactNode }) {
   }
 
   if (!firebaseUser) {
-    return <Navigate to="/login" replace />;
+    return <Navigate to="/login" state={{ from }} replace />;
   }
 
-  // US-02: Enforce mandatory unique username onboarding before accessing private screens
+  if (deactivatedInfo) {
+    return <Navigate to="/restore-account" state={{ from }} replace />;
+  }
+
   if (needsOnboarding || !profile) {
-    return <Navigate to="/complete-profile" replace />;
+    return <Navigate to="/complete-profile" state={{ from }} replace />;
   }
 
   return <>{children}</>;

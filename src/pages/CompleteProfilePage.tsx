@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { ArrowRight, AtSign, Loader2, LogOut } from 'lucide-react';
-import { Navigate, useNavigate } from 'react-router-dom';
+import { Navigate, useLocation, useNavigate } from 'react-router-dom';
 import Header from '../components/Header';
 import { useAuth } from '../context/AuthContext';
 
@@ -8,13 +8,21 @@ const USERNAME_REGEX = /^[a-z0-9._]{3,30}$/;
 
 export default function CompleteProfilePage() {
   const navigate = useNavigate();
+  const location = useLocation();
   const { firebaseUser, profile, needsOnboarding, loading, finishGoogleOnboarding, logout } =
     useAuth();
+
+  const rawFrom = (location.state as { from?: string } | null)?.from;
+  const redirectAfterOnboarding =
+    typeof rawFrom === 'string' && rawFrom.startsWith('/') && !rawFrom.startsWith('//')
+      ? rawFrom
+      : '/dashboard';
 
   const nameParts = (firebaseUser?.displayName || '').trim().split(/\s+/);
   const [firstName, setFirstName] = useState(nameParts[0] || '');
   const [lastName, setLastName] = useState(nameParts.slice(1).join(' ') || '');
   const [username, setUsername] = useState('');
+  const [usernameError, setUsernameError] = useState('');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -23,24 +31,30 @@ export default function CompleteProfilePage() {
   }
 
   if (!loading && profile && !needsOnboarding) {
-    return <Navigate to="/dashboard" replace />;
+    return <Navigate to={redirectAfterOnboarding} replace />;
   }
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError('');
+    setUsernameError('');
 
     if (firstName.trim().length < 2) {
       setError('Ingresa tus nombres (mínimo 2 caracteres).');
+      document.getElementById('ob-first')?.focus();
       return;
     }
     if (lastName.trim().length < 2) {
       setError('Ingresa tus apellidos (mínimo 2 caracteres).');
+      document.getElementById('ob-last')?.focus();
       return;
     }
     const cleanUsername = username.trim().toLowerCase();
     if (!USERNAME_REGEX.test(cleanUsername)) {
-      setError('Elige un nombre de usuario válido (3-30 caracteres: letras, números, puntos o guiones bajos).');
+      setUsernameError(
+        'Elige un nombre de usuario válido (3-30 caracteres: letras, números, puntos o guiones bajos).'
+      );
+      document.getElementById('ob-username')?.focus();
       return;
     }
 
@@ -51,9 +65,15 @@ export default function CompleteProfilePage() {
         lastName: lastName.trim(),
         username: cleanUsername,
       });
-      navigate('/dashboard');
+      navigate(redirectAfterOnboarding, { replace: true });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'No pudimos completar tu perfil.');
+      const msg = err instanceof Error ? err.message : 'No pudimos completar tu perfil.';
+      if (msg.toLowerCase().includes('usuario')) {
+        setUsernameError(msg);
+        document.getElementById('ob-username')?.focus();
+      } else {
+        setError(msg);
+      }
     } finally {
       setSubmitting(false);
     }
@@ -94,6 +114,8 @@ export default function CompleteProfilePage() {
                 <input
                   id="ob-first"
                   type="text"
+                  autoComplete="given-name"
+                  aria-required="true"
                   value={firstName}
                   onChange={(e) => setFirstName(e.target.value)}
                   className="w-full mt-1.5 h-[39px] rounded-[4px] bg-[#1e1f22] px-3 text-[13px] text-white border border-transparent focus:border-[#5865f2] focus:outline-none"
@@ -109,6 +131,8 @@ export default function CompleteProfilePage() {
                 <input
                   id="ob-last"
                   type="text"
+                  autoComplete="family-name"
+                  aria-required="true"
                   value={lastName}
                   onChange={(e) => setLastName(e.target.value)}
                   className="w-full mt-1.5 h-[39px] rounded-[4px] bg-[#1e1f22] px-3 text-[13px] text-white border border-transparent focus:border-[#5865f2] focus:outline-none"
@@ -131,16 +155,30 @@ export default function CompleteProfilePage() {
                 <input
                   id="ob-username"
                   type="text"
+                  autoComplete="username"
+                  aria-required="true"
+                  aria-invalid={Boolean(usernameError)}
+                  aria-describedby={usernameError ? 'ob-username-err' : 'ob-username-hint'}
                   value={username}
-                  onChange={(e) => setUsername(e.target.value.toLowerCase().replace(/\s+/g, ''))}
+                  onChange={(e) => {
+                    setUsername(e.target.value.toLowerCase().replace(/\s+/g, ''));
+                    setUsernameError('');
+                  }}
                   placeholder="usuario_unico"
-                  aria-describedby="ob-username-hint"
-                  className="w-full h-[39px] rounded-[4px] bg-[#1e1f22] pl-9 pr-3 text-[13px] text-white placeholder-[#7c8291] border border-transparent focus:border-[#5865f2] focus:outline-none"
+                  className={`w-full h-[39px] rounded-[4px] bg-[#1e1f22] pl-9 pr-3 text-[13px] text-white placeholder-[#9ca3b5] border ${
+                    usernameError ? 'border-[#e04f5f]' : 'border-transparent focus:border-[#5865f2]'
+                  } focus:outline-none`}
                 />
               </div>
-              <p id="ob-username-hint" className="mt-1 text-[10.5px] text-[#9ea3b0]">
-                Solo letras, números, puntos y guiones bajos.
-              </p>
+              {usernameError ? (
+                <p id="ob-username-err" role="alert" className="mt-1 text-[11px] text-[#ff8088]">
+                  {usernameError}
+                </p>
+              ) : (
+                <p id="ob-username-hint" className="mt-1 text-[10.5px] text-[#9ea3b0]">
+                  Solo letras, números, puntos y guiones bajos.
+                </p>
+              )}
             </div>
 
             {error && (

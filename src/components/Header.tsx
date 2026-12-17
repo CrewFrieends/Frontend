@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
-import { Video } from 'lucide-react';
+import { Pause, Play } from 'lucide-react';
 import { Link } from 'react-router-dom';
+import CrewLogo from './CrewLogo';
 
 const WELLNESS_TIPS = [
   {
@@ -19,13 +20,23 @@ const WELLNESS_TIPS = [
 
 export default function Header() {
   const [activeTip, setActiveTip] = useState(0);
+  const [paused, setPaused] = useState(false);
+  const [hoverOrFocus, setHoverOrFocus] = useState(false);
+  const [manualSelection, setManualSelection] = useState(false);
 
   useEffect(() => {
+    if (paused || hoverOrFocus) return;
     const interval = setInterval(() => {
+      setManualSelection(false);
       setActiveTip((prev) => (prev + 1) % WELLNESS_TIPS.length);
     }, 7000);
     return () => clearInterval(interval);
-  }, [activeTip]);
+  }, [activeTip, paused, hoverOrFocus]);
+
+  const selectTipManually = (idx: number) => {
+    setManualSelection(true);
+    setActiveTip(idx);
+  };
 
   const currentTip = WELLNESS_TIPS[activeTip];
 
@@ -35,16 +46,26 @@ export default function Header() {
       <Link
         to="/"
         aria-label="CREW — Ir al inicio"
-        className="flex items-center gap-3 group rounded-md"
+        className="flex items-center gap-2.5 group rounded-md"
       >
-        <div className="w-[34px] h-[34px] rounded-[9px] bg-[#2f6df6] flex items-center justify-center shadow-[0_0_20px_rgba(47,109,246,0.45)] group-hover:bg-[#3b78ff] transition-colors">
-          <Video className="w-[17px] h-[17px] text-white" strokeWidth={2.1} aria-hidden="true" />
-        </div>
+        <CrewLogo className="w-[38px] h-[38px] transition-transform duration-200 group-hover:scale-105" />
         <span className="text-[15.5px] font-extrabold tracking-[0.11em] text-white">CREW</span>
       </Link>
 
-      {/* Wellness tip carousel */}
-      <div className="hidden md:flex items-center gap-3.5" aria-label="Consejos de bienestar">
+      {/* Wellness tip carousel (WCAG 2.2 SC 2.2.2 Pause/Stop/Hide + non-intrusive SR live behavior) */}
+      <div
+        role="region"
+        aria-label="Consejos de bienestar"
+        onMouseEnter={() => setHoverOrFocus(true)}
+        onMouseLeave={() => setHoverOrFocus(false)}
+        onFocus={() => setHoverOrFocus(true)}
+        onBlur={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setHoverOrFocus(false);
+          }
+        }}
+        className="hidden md:flex items-center gap-3"
+      >
         <span
           className="w-[7px] h-[7px] rounded-full bg-[#4ade80] shadow-[0_0_10px_rgba(74,222,128,0.85)] shrink-0"
           aria-hidden="true"
@@ -52,15 +73,33 @@ export default function Header() {
 
         <div
           key={activeTip}
-          aria-live="polite"
+          aria-live={manualSelection ? 'polite' : 'off'}
+          aria-atomic="true"
           className="text-right text-[11.5px] leading-[1.42] text-slate-200/90 animate-tip-fade max-w-[440px]"
         >
           <p>{currentTip.line1}</p>
           <p className="text-slate-300/85">{currentTip.line2}</p>
         </div>
 
+        <button
+          type="button"
+          onClick={() => setPaused((prev) => !prev)}
+          aria-pressed={paused}
+          aria-label={
+            paused ? 'Reanudar rotación de consejos de bienestar' : 'Pausar rotación de consejos de bienestar'
+          }
+          title={paused ? 'Reanudar consejos' : 'Pausar consejos'}
+          className="min-w-[24px] min-h-[24px] flex items-center justify-center rounded-sm text-slate-300 hover:text-white hover:bg-white/[0.08] cursor-pointer"
+        >
+          {paused ? (
+            <Play className="w-3 h-3" aria-hidden="true" />
+          ) : (
+            <Pause className="w-3 h-3" aria-hidden="true" />
+          )}
+        </button>
+
         <div
-          className="flex items-center gap-0.5 ml-1"
+          className="flex items-center gap-0.5"
           role="tablist"
           aria-label="Selector de consejos de bienestar"
         >
@@ -69,18 +108,32 @@ export default function Header() {
             return (
               <button
                 key={idx}
+                id={`wellness-tip-tab-${idx}`}
                 type="button"
                 role="tab"
                 aria-selected={isActive}
                 aria-label={`Mostrar consejo ${idx + 1} de ${WELLNESS_TIPS.length}`}
-                onClick={() => setActiveTip(idx)}
-                className="group py-2.5 px-[2.5px] flex items-center justify-center cursor-pointer rounded-sm"
+                onClick={() => selectTipManually(idx)}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowRight') {
+                    e.preventDefault();
+                    const nextIdx = (activeTip + 1) % WELLNESS_TIPS.length;
+                    selectTipManually(nextIdx);
+                    document.getElementById(`wellness-tip-tab-${nextIdx}`)?.focus();
+                  } else if (e.key === 'ArrowLeft') {
+                    e.preventDefault();
+                    const prevIdx = (activeTip - 1 + WELLNESS_TIPS.length) % WELLNESS_TIPS.length;
+                    selectTipManually(prevIdx);
+                    document.getElementById(`wellness-tip-tab-${prevIdx}`)?.focus();
+                  }
+                }}
+                className="group min-w-[24px] min-h-[24px] flex items-center justify-center cursor-pointer rounded-sm"
               >
                 <span
                   className={`block h-[3px] rounded-full transition-all duration-300 ${
                     isActive
                       ? 'w-[18px] bg-white'
-                      : 'w-[4px] bg-white/35 group-hover:bg-white/75'
+                      : 'w-[5px] bg-white/40 group-hover:bg-white/80'
                   }`}
                 />
               </button>

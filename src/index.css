@@ -14,6 +14,16 @@
     padding: 0;
   }
 
+  /* Keep Chrome/Edge autofilled inputs aligned with CREW dark theme */
+  input:-webkit-autofill,
+  input:-webkit-autofill:hover,
+  input:-webkit-autofill:focus {
+    -webkit-box-shadow: 0 0 0 1000px #1e1f22 inset;
+    -webkit-text-fill-color: #ffffff;
+    caret-color: #ffffff;
+    transition: background-color 5000s ease-in-out 0s;
+  }
+
   /* WCAG 2.2 AA visible keyboard focus outline across interactive controls */
   a:focus-visible,
   button:focus-visible,
@@ -73,6 +83,15 @@
 
 .animate-form-fade {
   animation: cardFormFade 0.22s ease-out both;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
 }
 
 @media (prefers-reduced-motion: reduce) {

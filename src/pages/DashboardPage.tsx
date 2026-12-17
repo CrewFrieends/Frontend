@@ -1,35 +1,210 @@
-import { useEffect, useState, type FormEvent } from 'react';
-import {
-  Link2,
-  LogOut,
-  Plus,
-  ShieldCheck,
-  Trash2,
-  User as UserIcon,
-  Users,
-  Video,
-} from 'lucide-react';
-import { Link } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { io, type Socket } from 'socket.io-client';
+import { useNavigate, useParams } from 'react-router-dom';
+import ConfirmDialog from '../components/ConfirmDialog';
+import ChannelSidebar from '../components/workspace/ChannelSidebar';
+import ChatDrawer from '../components/workspace/ChatDrawer';
+import CreateChannelModal from '../components/workspace/CreateChannelModal';
+import DeviceSettingsModal from '../components/workspace/DeviceSettingsModal';
+import MeetingEndingPrompt from '../components/workspace/MeetingEndingPrompt';
+import RemoteAudioPlayer from '../components/workspace/RemoteAudioPlayer';
+import RoomManageModal, { type ManageTab } from '../components/workspace/RoomManageModal';
+import VideoCallStage from '../components/workspace/VideoCallStage';
+import VoiceChannelBubbles from '../components/workspace/VoiceChannelBubbles';
+import WorkspaceBottomBar from '../components/workspace/WorkspaceBottomBar';
+import WorkspaceTopBar from '../components/workspace/WorkspaceTopBar';
 import { useAuth } from '../context/AuthContext';
+import { useLocalMedia } from '../hooks/useLocalMedia';
+import { useWebRTC } from '../hooks/useWebRTC';
 import {
   createRoom,
-  deleteRoom,
+  createSubchannel,
+  endRoomMeeting,
+  extendRoomMeeting,
+  fetchRoomMessages,
   joinRoom,
   listRooms,
+  listTrashRooms,
   pingFirestoreViaApi,
+  REALTIME_BASE_URL,
+  reopenRoomMeeting,
+  restoreRoom,
+  restoreSubchannel,
+  softDeleteRoom,
+  softDeleteSubchannel,
+  updateRoom,
 } from '../services/api';
-import type { StudyRoom, SystemPingResult } from '../types/auth';
+import type {
+  ChatMessage,
+  CreateRoomPayload,
+  DirectMessage,
+  LiveParticipant,
+  MediaSettingsState,
+  ParticipantLocalPrefs,
+  SettingsTab,
+  StudyRoom,
+  SystemPingResult,
+  UpdateRoomPayload,
+} from '../types/auth';
+
+const DEFAULT_MEDIA_SETTINGS: MediaSettingsState = {
+  micEnabled: true,
+  camEnabled: false,
+  soundEnabled: true,
+  micVolume: 85,
+  outputVolume: 90,
+  noiseSuppression: true,
+  echoCancellation: true,
+  hdVideo: true,
+  selectedMicId: 'default',
+  selectedCamId: 'default',
+  selectedSpeakerId: 'default',
+};
+
+type PendingConfirmation =
+  | { type: 'logout' }
+  | { type: 'delete-room'; room: StudyRoom }
+  | { type: 'delete-subchannel'; roomId: string; subchannelId: string }
+  | { type: 'end-meeting'; room: StudyRoom }
+  | null;
+
+function formatCountdown(ms: number): string {
+  const totalSec = Math.max(0, Math.ceil(ms / 1000));
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return hours > 0 ? `${hours}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+}
 
 export default function DashboardPage() {
-  const { profile, getIdToken, logout } = useAuth();
-  const [rooms, setRooms] = useState<StudyRoom[]>([]);
-  const [pingStatus, setPingStatus] = useState<SystemPingResult | null>(null);
-  const [newRoomName, setNewRoomName] = useState('');
-  const [joinCode, setJoinCode] = useState('');
-  const [notice, setNotice] = useState('');
-  const [error, setError] = useState('');
-  const [loadingRooms, setLoadingRooms] = useState(true);
+  const navigate = useNavigate();
+  const { roomId: routeRoomId } = useParams<{ roomId?: string }>();
+  const { profile, getIdToken, loginWithGoogle, logout } = useAuth();
 
+  // Rooms, Trash (30-day soft deletes) & Subchannels
+  const [rooms, setRooms] = useState<StudyRoom[]>([]);
+  const [trashRooms, setTrashRooms] = useState<StudyRoom[]>([]);
+  const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
+  const [activeSubchannel, setActiveSubchannel] = useState('general');
+  const [inCall, setInCall] = useState(true);
+  const [pingStatus, setPingStatus] = useState<SystemPingResult | null>(null);
+
+  // Realtime presence, messages, DMs & WebRTC ICE
+  const [realtimeConnected, setRealtimeConnected] = useState(false);
+  const [activeSocket, setActiveSocket] = useState<Socket | null>(null);
+  const [iceServers, setIceServers] = useState<RTCIceServer[]>([]);
+  const [remoteParticipants, setRemoteParticipants] = useState<LiveParticipant[]>([]);
+  const [roomMessages, setRoomMessages] = useState<ChatMessage[]>([]);
+  const [historyLimit, setHistoryLimit] = useState(50);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const [directMessages, setDirectMessages] = useState<DirectMessage[]>([]);
+
+  // Per-user personal controls (available to ANY user, no host needed!)
+  const [pinnedUid, setPinnedUid] = useState<string | null>(null);
+  const [localPrefs, setLocalPrefs] = useState<Record<string, ParticipantLocalPrefs>>({});
+
+  // Media settings & optional loopback voice test
+  const [mediaSettings, setMediaSettings] = useState<MediaSettingsState>(DEFAULT_MEDIA_SETTINGS);
+  const [loopbackTest, setLoopbackTest] = useState(false);
+
+  // Schedule countdown & 5-minute ending prompt
+  const [remainingMs, setRemainingMs] = useState<number | null>(null);
+  const [endingPromptDismissedForEnd, setEndingPromptDismissedForEnd] = useState<string | null>(null);
+  const [extendingMeeting, setExtendingMeeting] = useState(false);
+
+  // UI overlays, modals & centered ConfirmDialog
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatTab, setChatTab] = useState<'room' | 'dm'>('room');
+  const [dmTarget, setDmTarget] = useState<LiveParticipant | null>(null);
+  const [unreadChatCount, setUnreadChatCount] = useState(0);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('mic');
+  const [manageOpen, setManageOpen] = useState(false);
+  const [manageTab, setManageTab] = useState<ManageTab>('whitelist');
+  const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmation>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const [toast, setToast] = useState<{ type: 'info' | 'error'; text: string } | null>(null);
+  const [srAnnouncement, setSrAnnouncement] = useState('');
+  const [srUrgentAnnouncement, setSrUrgentAnnouncement] = useState('');
+  const [copiedInvite, setCopiedInvite] = useState(false);
+
+  const socketRef = useRef<Socket | null>(null);
+  const chatOpenRef = useRef(chatOpen);
+  const activeSubchannelRef = useRef(activeSubchannel);
+  const mediaRef = useRef(mediaSettings);
+  const autoEndedKeyRef = useRef<string | null>(null);
+  const initialRoomsLoadedRef = useRef(false);
+
+  useEffect(() => {
+    chatOpenRef.current = chatOpen;
+  }, [chatOpen]);
+  useEffect(() => {
+    activeSubchannelRef.current = activeSubchannel;
+  }, [activeSubchannel]);
+  useEffect(() => {
+    mediaRef.current = mediaSettings;
+  }, [mediaSettings]);
+
+  const showToast = useCallback((text: string, type: 'info' | 'error' = 'info') => {
+    setToast({ type, text });
+    if (type === 'error') {
+      setSrUrgentAnnouncement(text);
+    } else {
+      setSrAnnouncement(text);
+    }
+  }, []);
+
+  // Cleanly exits the active voice channel, shuts down mic/cam/WebRTC, and returns to neutral dashboard
+  const exitCurrentChannel = useCallback(
+    (notice?: string) => {
+      setLoopbackTest(false);
+      setInCall(false);
+      setActiveRoomId(null);
+      setActiveSubchannel('general');
+      setRemoteParticipants([]);
+      setRoomMessages([]);
+      setPinnedUid(null);
+      setDmTarget(null);
+      setChatOpen(false);
+      setUnreadChatCount(0);
+      setRemainingMs(null);
+      if (routeRoomId) {
+        navigate('/dashboard', { replace: true });
+      }
+      if (notice) {
+        showToast(notice);
+      }
+    },
+    [navigate, routeRoomId, showToast]
+  );
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = setTimeout(() => setToast(null), 4500);
+    return () => clearTimeout(timer);
+  }, [toast]);
+
+  const activeRoom = useMemo(
+    () => rooms.find((r) => r.id === activeRoomId) || null,
+    [rooms, activeRoomId]
+  );
+
+  const isHost = Boolean(activeRoom && profile && activeRoom.hostUid === profile.uid);
+
+  const refreshTrash = useCallback(async () => {
+    try {
+      const token = await getIdToken();
+      const deleted = await listTrashRooms(token);
+      setTrashRooms(deleted);
+    } catch {
+      // Non-blocking
+    }
+  }, [getIdToken]);
+
+  // Initial load: Firestore ping + active rooms + soft-deleted trash rooms
   useEffect(() => {
     let active = true;
 
@@ -40,81 +215,796 @@ export default function DashboardPage() {
       .catch(() => {});
 
     getIdToken()
-      .then((token) => listRooms(token))
-      .then((data) => {
-        if (active) setRooms(data);
+      .then(async (token) => {
+        const [loadedRooms, deletedRooms] = await Promise.all([
+          listRooms(token),
+          listTrashRooms(token).catch(() => []),
+        ]);
+        if (!active) return;
+
+        // US-08: Direct link /salas/:roomId auto-joins and selects the requested room
+        let nextRooms = loadedRooms;
+        let initialSelectedId: string | null = loadedRooms[0]?.id || null;
+        if (routeRoomId) {
+          const cleanId = routeRoomId.trim();
+          const alreadyMember = loadedRooms.find((r) => r.id === cleanId);
+          if (alreadyMember) {
+            initialSelectedId = alreadyMember.id;
+          } else {
+            try {
+              const joined = await joinRoom(token, cleanId);
+              if (!active) return;
+              nextRooms = [joined, ...loadedRooms];
+              initialSelectedId = joined.id;
+              showToast(`Ingresaste a la sala "${joined.name}" por enlace directo.`);
+            } catch (joinErr) {
+              if (active) {
+                showToast(
+                  joinErr instanceof Error
+                    ? joinErr.message
+                    : 'No fue posible abrir la sala del enlace.',
+                  'error'
+                );
+              }
+            }
+          }
+        }
+
+        setRooms(nextRooms);
+        setTrashRooms(deletedRooms);
+        if (routeRoomId && initialSelectedId) {
+          setActiveRoomId(initialSelectedId);
+          setInCall(true);
+        } else if (!initialRoomsLoadedRef.current && initialSelectedId) {
+          setActiveRoomId((prev) => prev || initialSelectedId);
+        }
+        initialRoomsLoadedRef.current = true;
       })
       .catch((err) => {
-        if (active) setError(err instanceof Error ? err.message : 'No pudimos cargar tus salas.');
-      })
-      .finally(() => {
-        if (active) setLoadingRooms(false);
+        if (active) {
+          showToast(
+            err instanceof Error ? err.message : 'No se pudieron cargar tus canales de voz.',
+            'error'
+          );
+        }
       });
 
     return () => {
       active = false;
     };
-  }, [getIdToken]);
+  }, [getIdToken, showToast, routeRoomId]);
 
-  const handleCreateRoom = async (e: FormEvent) => {
-    e.preventDefault();
-    setError('');
-    setNotice('');
-    if (newRoomName.trim().length < 3) {
-      setError('Ingresa un nombre de al menos 3 caracteres para la sala.');
+  // Reset history page size when switching room or #subchannel
+  useEffect(() => {
+    setHistoryLimit(50);
+  }, [activeRoomId, activeSubchannel]);
+
+  // US-11: Load persisted chat history for active room + #subchannel (supports loading older messages)
+  useEffect(() => {
+    if (!activeRoomId) {
+      setRoomMessages([]);
+      setLoadingHistory(false);
       return;
     }
-    try {
-      const token = await getIdToken();
-      const created = await createRoom(token, { name: newRoomName.trim(), isPrivate: true });
-      setRooms((prev) => [created, ...prev]);
-      setNewRoomName('');
-      setNotice(`Sala "${created.name}" creada con código ${created.id}.`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'No fue posible crear la sala.');
+
+    let active = true;
+    setLoadingHistory(true);
+    getIdToken()
+      .then((token) => fetchRoomMessages(token, activeRoomId, activeSubchannel, historyLimit))
+      .then((msgs) => {
+        if (active) setRoomMessages(msgs);
+      })
+      .catch(() => {
+        if (active) setRoomMessages([]);
+      })
+      .finally(() => {
+        if (active) setLoadingHistory(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [activeRoomId, activeSubchannel, historyLimit, getIdToken]);
+
+  const handleCameraError = useCallback(
+    (msg: string) => {
+      showToast(msg, 'error');
+      setMediaSettings((prev) => ({ ...prev, camEnabled: false }));
+    },
+    [showToast]
+  );
+
+  const isCallActive = Boolean(activeRoom && inCall && activeRoom.meetingStatus === 'active');
+
+  // Independent real Microphone & Camera acquisition + live voice activity meter
+  const {
+    localMediaStream,
+    localVideoStream,
+    micStatus,
+    micError,
+    micLevel,
+    isSpeaking,
+    requestMicrophoneAgain,
+  } = useLocalMedia({
+    active: isCallActive,
+    settings: mediaSettings,
+    loopbackTest,
+    onCameraError: handleCameraError,
+  });
+
+  // Connect authenticated Socket.IO client while user is actively in a meeting
+  useEffect(() => {
+    if (!activeRoomId || !profile || !inCall || activeRoom?.meetingStatus === 'ended') {
+      setRealtimeConnected(false);
+      setActiveSocket(null);
+      setRemoteParticipants([]);
+      return;
     }
+
+    let disposed = false;
+    let socket: Socket | null = null;
+
+    getIdToken()
+      .then((token) => {
+        if (disposed) return;
+
+        socket = io(REALTIME_BASE_URL, {
+          transports: ['websocket', 'polling'],
+          auth: { token },
+        });
+        socketRef.current = socket;
+        setActiveSocket(socket);
+
+        socket.on('connect', () => {
+          setRealtimeConnected(true);
+          socket?.emit(
+            'room:join',
+            {
+              roomId: activeRoomId,
+              micEnabled: mediaRef.current.micEnabled,
+              camEnabled: mediaRef.current.camEnabled,
+            },
+            (ack: {
+              ok: boolean;
+              error?: string;
+              participants?: LiveParticipant[];
+              iceServers?: RTCIceServer[];
+            }) => {
+              if (!ack?.ok) {
+                showToast(ack?.error || 'No fue posible conectarse a la sala.', 'error');
+                return;
+              }
+              if (Array.isArray(ack.participants)) {
+                setRemoteParticipants(ack.participants.filter((p) => p.uid !== profile.uid));
+              }
+              if (Array.isArray(ack.iceServers)) {
+                setIceServers(ack.iceServers);
+              }
+            }
+          );
+        });
+
+        socket.on('disconnect', () => {
+          setRealtimeConnected(false);
+        });
+
+        socket.on('room:user-joined', (payload: { participant: LiveParticipant }) => {
+          if (!payload?.participant || payload.participant.uid === profile.uid) return;
+          setRemoteParticipants((prev) => {
+            const filtered = prev.filter((p) => p.uid !== payload.participant.uid);
+            return [...filtered, payload.participant];
+          });
+          showToast(`@${payload.participant.username} se unió a la reunión.`);
+        });
+
+        socket.on('room:user-left', (payload: { uid: string; socketId: string; username?: string }) => {
+          setRemoteParticipants((prev) =>
+            prev.filter((p) => p.socketId !== payload.socketId && p.uid !== payload.uid)
+          );
+        });
+
+        socket.on(
+          'media:state-updated',
+          (payload: { uid: string; micEnabled: boolean; camEnabled: boolean }) => {
+            setRemoteParticipants((prev) =>
+              prev.map((p) =>
+                p.uid === payload.uid
+                  ? { ...p, micEnabled: payload.micEnabled, camEnabled: payload.camEnabled }
+                  : p
+              )
+            );
+          }
+        );
+
+        // Live sync when host ends meeting for EVERYONE (exits current channel immediately)
+        socket.on('room:ended', (payload: { roomId: string; reason?: string }) => {
+          setRooms((prev) =>
+            prev.map((r) =>
+              r.id === payload.roomId
+                ? { ...r, meetingStatus: 'ended', endedAt: new Date().toISOString() }
+                : r
+            )
+          );
+          exitCurrentChannel(payload.reason || 'El anfitrión finalizó la reunión.');
+        });
+
+        // Live sync when host updates schedule or extends +30 minutes!
+        socket.on(
+          'room:schedule-updated',
+          (payload: {
+            roomId: string;
+            scheduleMode: 'free' | 'scheduled';
+            scheduledStartAt: string | null;
+            scheduledEndAt: string | null;
+            extendedMinutes?: number;
+          }) => {
+            setRooms((prev) =>
+              prev.map((r) =>
+                r.id === payload.roomId
+                  ? {
+                      ...r,
+                      scheduleMode: payload.scheduleMode,
+                      scheduledStartAt: payload.scheduledStartAt,
+                      scheduledEndAt: payload.scheduledEndAt,
+                    }
+                  : r
+              )
+            );
+            setEndingPromptDismissedForEnd(null);
+            if (payload.extendedMinutes) {
+              showToast(`El anfitrión extendió la reunión ${payload.extendedMinutes} minutos más.`);
+            } else {
+              showToast('El anfitrión actualizó el horario de la reunión.');
+            }
+          }
+        );
+
+        socket.on('chat:message', (msg: ChatMessage) => {
+          const msgSub = msg.subchannel || 'general';
+          if (msgSub === activeSubchannelRef.current) {
+            setRoomMessages((prev) =>
+              prev.some((existing) => existing.id === msg.id) ? prev : [...prev, msg]
+            );
+          }
+          if (msg.senderUid !== profile.uid) {
+            setSrAnnouncement(`Nuevo mensaje en #${msgSub} de @${msg.senderUsername}: ${msg.content}`);
+          }
+          if (!chatOpenRef.current && msg.senderUid !== profile.uid) {
+            setUnreadChatCount((c) => c + 1);
+          }
+        });
+
+        socket.on('chat:direct', (dm: DirectMessage) => {
+          setDirectMessages((prev) =>
+            prev.some((existing) => existing.id === dm.id) ? prev : [...prev, dm]
+          );
+          if (!chatOpenRef.current) {
+            setUnreadChatCount((c) => c + 1);
+          }
+          showToast(`Mensaje privado de @${dm.fromUsername}: ${dm.content}`);
+        });
+      })
+      .catch(() => {
+        if (!disposed) setRealtimeConnected(false);
+      });
+
+    return () => {
+      disposed = true;
+      if (socket) {
+        socket.emit('room:leave');
+        socket.disconnect();
+      }
+      socketRef.current = null;
+      setActiveSocket(null);
+      setRealtimeConnected(false);
+      setRemoteParticipants([]);
+    };
+  }, [activeRoomId, activeRoom?.meetingStatus, inCall, profile, getIdToken, showToast, exitCurrentChannel]);
+
+  // Real-time WebRTC P2P video/audio hook (Perfect Negotiation + ICE queueing)
+  const { remoteStreams, peerStates } = useWebRTC({
+    socket: activeSocket,
+    roomId: activeRoomId,
+    inCall: isCallActive,
+    localStream: localMediaStream,
+    iceServers,
+    remoteParticipants,
+  });
+
+  // Live Schedule Countdown & 5-minute Warning + Auto-End at 00:00
+  const executeEndMeeting = useCallback(
+    async (room: StudyRoom, reason?: string) => {
+      const token = await getIdToken();
+      const updated = await endRoomMeeting(token, room.id);
+      setRooms((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+      if (socketRef.current?.connected) {
+        socketRef.current.emit('room:end', { roomId: room.id, reason });
+      }
+      exitCurrentChannel(reason || 'Reunión finalizada para todos los participantes.');
+    },
+    [getIdToken, exitCurrentChannel]
+  );
+
+  useEffect(() => {
+    if (
+      !activeRoom ||
+      !inCall ||
+      activeRoom.meetingStatus !== 'active' ||
+      activeRoom.scheduleMode !== 'scheduled' ||
+      !activeRoom.scheduledEndAt
+    ) {
+      setRemainingMs(null);
+      return;
+    }
+
+    const endMs = Date.parse(activeRoom.scheduledEndAt);
+    const updateTick = () => {
+      const diff = endMs - Date.now();
+      setRemainingMs(Math.max(0, diff));
+
+      if (diff <= 0) {
+        const endKey = `${activeRoom.id}:${activeRoom.scheduledEndAt}`;
+        if (autoEndedKeyRef.current !== endKey) {
+          autoEndedKeyRef.current = endKey;
+          if (isHost) {
+            void executeEndMeeting(
+              activeRoom,
+              'El tiempo programado de la reunión ha finalizado.'
+            ).catch(() => {});
+          } else {
+            exitCurrentChannel('El tiempo programado de la reunión ha finalizado.');
+          }
+        }
+      }
+    };
+
+    updateTick();
+    const timer = setInterval(updateTick, 1000);
+    return () => clearInterval(timer);
+  }, [activeRoom, inCall, isHost, executeEndMeeting, exitCurrentChannel]);
+
+  const FIVE_MINUTES_MS = 5 * 60 * 1000;
+  const isEndingSoon =
+    remainingMs !== null && remainingMs > 0 && remainingMs <= FIVE_MINUTES_MS;
+  const showEndingPrompt = Boolean(
+    isEndingSoon &&
+      activeRoom?.scheduledEndAt &&
+      endingPromptDismissedForEnd !== activeRoom.scheduledEndAt
+  );
+
+  const broadcastMediaState = useCallback(
+    (micEnabled: boolean, camEnabled: boolean) => {
+      if (socketRef.current?.connected && activeRoomId) {
+        socketRef.current.emit('media:toggle', {
+          roomId: activeRoomId,
+          micEnabled,
+          camEnabled,
+        });
+      }
+    },
+    [activeRoomId]
+  );
+
+  const allParticipants = useMemo<LiveParticipant[]>(() => {
+    if (!profile || !inCall) return [];
+    const selfParticipant: LiveParticipant = {
+      socketId: activeSocket?.id || 'local-self',
+      uid: profile.uid,
+      username: profile.username,
+      fullName: profile.fullName,
+      avatarUrl: profile.avatarUrl,
+      micEnabled: mediaSettings.micEnabled,
+      camEnabled: mediaSettings.camEnabled,
+      isSelf: true,
+      isHost: Boolean(activeRoom && activeRoom.hostUid === profile.uid),
+    };
+
+    const peers = remoteParticipants.map((p) => ({
+      ...p,
+      isHost: Boolean(activeRoom && activeRoom.hostUid === p.uid),
+    }));
+
+    return [selfParticipant, ...peers];
+  }, [profile, inCall, activeSocket?.id, mediaSettings.micEnabled, mediaSettings.camEnabled, activeRoom, remoteParticipants]);
+
+  const handleSelectRoom = (room: StudyRoom) => {
+    setActiveRoomId(room.id);
+    const firstActiveSub = room.subchannels?.find((s) => !s.deletedAt)?.name || 'general';
+    setActiveSubchannel(firstActiveSub);
+    setInCall(room.meetingStatus !== 'ended');
+    setPinnedUid(null);
+    setDmTarget(null);
   };
 
-  const handleJoinRoom = async (e: FormEvent) => {
-    e.preventDefault();
-    setError('');
-    setNotice('');
-    if (!joinCode.trim()) {
-      setError('Ingresa el código de la sala a la que deseas unirte.');
-      return;
-    }
+  const handleCreateChannel = async (payload: CreateRoomPayload) => {
+    const token = await getIdToken();
+    const created = await createRoom(token, payload);
+    setRooms((prev) => [created, ...prev]);
+    setActiveRoomId(created.id);
+    setActiveSubchannel(created.subchannels?.[0]?.name || 'general');
+    setInCall(true);
+    showToast(`Canal "${created.name}" creado (${created.id}).`);
+  };
+
+  const handleJoinChannel = async (code: string) => {
     try {
       const token = await getIdToken();
-      const joined = await joinRoom(token, joinCode.trim());
+      const joined = await joinRoom(token, code);
       setRooms((prev) => (prev.some((r) => r.id === joined.id) ? prev : [joined, ...prev]));
-      setJoinCode('');
-      setNotice(`Te uniste a la sala "${joined.name}".`);
+      setActiveRoomId(joined.id);
+      setActiveSubchannel(joined.subchannels?.find((s) => !s.deletedAt)?.name || 'general');
+      setInCall(joined.meetingStatus !== 'ended');
+      showToast(`Te uniste al canal "${joined.name}".`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'No pudimos unirte a esa sala.');
+      showToast(err instanceof Error ? err.message : 'No fue posible unirse a la sala.', 'error');
+      throw err;
     }
   };
 
-  const handleDeleteRoom = async (roomId: string) => {
-    setError('');
-    setNotice('');
-    try {
-      const token = await getIdToken();
-      await deleteRoom(token, roomId);
-      setRooms((prev) => prev.filter((r) => r.id !== roomId));
-      setNotice('Sala eliminada correctamente.');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'No se pudo eliminar la sala.');
+  const handleUpdateRoom = async (roomId: string, patch: UpdateRoomPayload) => {
+    const token = await getIdToken();
+    const updated = await updateRoom(token, roomId, patch);
+    setRooms((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+
+    if (
+      (patch.scheduleMode !== undefined || patch.scheduledEndAt !== undefined) &&
+      socketRef.current?.connected
+    ) {
+      socketRef.current.emit('room:schedule-update', {
+        roomId: updated.id,
+        scheduleMode: updated.scheduleMode,
+        scheduledStartAt: updated.scheduledStartAt,
+        scheduledEndAt: updated.scheduledEndAt,
+      });
     }
   };
+
+  const handleExtend30Min = async () => {
+    if (!activeRoom) return;
+    setExtendingMeeting(true);
+    try {
+      const token = await getIdToken();
+      const updated = await extendRoomMeeting(token, activeRoom.id, 30);
+      setRooms((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+      setEndingPromptDismissedForEnd(null);
+      if (socketRef.current?.connected) {
+        socketRef.current.emit('room:schedule-update', {
+          roomId: updated.id,
+          scheduleMode: updated.scheduleMode,
+          scheduledStartAt: updated.scheduledStartAt,
+          scheduledEndAt: updated.scheduledEndAt,
+          extendedMinutes: 30,
+        });
+      }
+      showToast('Reunión extendida 30 minutos más para todos.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'No se pudo extender la reunión.', 'error');
+    } finally {
+      setExtendingMeeting(false);
+    }
+  };
+
+  const handleReopenMeeting = async () => {
+    if (!activeRoom) return;
+    try {
+      const token = await getIdToken();
+      const updated = await reopenRoomMeeting(token, activeRoom.id);
+      setRooms((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+      setInCall(true);
+      showToast('Reunión reabierta.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'No se pudo reabrir la reunión.', 'error');
+    }
+  };
+
+  const handleCreateSubchannel = async (name: string) => {
+    if (!activeRoomId) return;
+    const token = await getIdToken();
+    const updatedRoom = await createSubchannel(token, activeRoomId, name);
+    setRooms((prev) => prev.map((r) => (r.id === updatedRoom.id ? updatedRoom : r)));
+    setActiveSubchannel(name);
+    showToast(`Subcanal #${name} creado.`);
+  };
+
+  const handleRestoreRoom = async (roomId: string) => {
+    try {
+      const token = await getIdToken();
+      const restored = await restoreRoom(token, roomId);
+      setTrashRooms((prev) => prev.filter((r) => r.id !== roomId));
+      setRooms((prev) => [restored, ...prev]);
+      setActiveRoomId(restored.id);
+      setInCall(true);
+      showToast(`Canal "${restored.name}" restaurado desde la papelera.`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'No se pudo restaurar el canal.', 'error');
+    }
+  };
+
+  const handleRestoreSubchannel = async (roomId: string, subchannelId: string) => {
+    try {
+      const token = await getIdToken();
+      const updated = await restoreSubchannel(token, roomId, subchannelId);
+      setRooms((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+      showToast(`Subcanal #${subchannelId} restaurado.`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'No se pudo restaurar el subcanal.', 'error');
+    }
+  };
+
+  // Executes centered ConfirmDialog action (Logout, Soft-Delete Room, Soft-Delete Subchannel, End Meeting)
+  const handleConfirmPendingAction = async () => {
+    if (!pendingConfirm) return;
+    setConfirmBusy(true);
+    try {
+      if (pendingConfirm.type === 'logout') {
+        await logout();
+        return;
+      }
+
+      if (pendingConfirm.type === 'delete-room') {
+        const token = await getIdToken();
+        const { room: deleted } = await softDeleteRoom(token, pendingConfirm.room.id);
+        if (socketRef.current?.connected && activeRoomId === deleted.id) {
+          socketRef.current.emit('room:end', {
+            roomId: deleted.id,
+            reason: 'El anfitrión movió esta sala a la papelera.',
+          });
+        }
+        setRooms((prev) => prev.filter((r) => r.id !== deleted.id));
+        setTrashRooms((prev) => [deleted, ...prev]);
+        if (activeRoomId === deleted.id) {
+          exitCurrentChannel('Canal movido a la papelera (30 días para restaurar).');
+        } else {
+          showToast('Canal movido a la papelera (30 días para restaurar).');
+        }
+      }
+
+      if (pendingConfirm.type === 'delete-subchannel') {
+        const token = await getIdToken();
+        const updated = await softDeleteSubchannel(
+          token,
+          pendingConfirm.roomId,
+          pendingConfirm.subchannelId
+        );
+        setRooms((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+        if (activeSubchannel === pendingConfirm.subchannelId) {
+          setActiveSubchannel('general');
+        }
+        showToast(`Subcanal #${pendingConfirm.subchannelId} movido a la papelera por 30 días.`);
+      }
+
+      if (pendingConfirm.type === 'end-meeting') {
+        await executeEndMeeting(pendingConfirm.room);
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'No se pudo completar la acción.', 'error');
+    } finally {
+      setConfirmBusy(false);
+      setPendingConfirm(null);
+    }
+  };
+
+  const handleSendRoomMessage = async (content: string) => {
+    if (!activeRoomId || !socketRef.current?.connected) {
+      throw new Error('Debes estar dentro de la reunión activa para enviar mensajes en vivo.');
+    }
+    await new Promise<void>((resolve, reject) => {
+      socketRef.current?.emit(
+        'chat:send',
+        { roomId: activeRoomId, subchannel: activeSubchannel, content },
+        (ack: { ok: boolean; error?: string }) => {
+          if (ack?.ok) resolve();
+          else reject(new Error(ack?.error || 'No se pudo enviar el mensaje.'));
+        }
+      );
+    });
+  };
+
+  const handleSendDirectMessage = async (target: LiveParticipant, content: string) => {
+    if (!activeRoomId || !socketRef.current?.connected) {
+      throw new Error('Debes estar conectado en la sala para enviar mensajes privados.');
+    }
+    await new Promise<void>((resolve, reject) => {
+      socketRef.current?.emit(
+        'chat:direct',
+        { roomId: activeRoomId, targetSocketId: target.socketId, content },
+        (ack: { ok: boolean; message?: DirectMessage; error?: string }) => {
+          if (ack?.ok && ack.message) {
+            setDirectMessages((prev) => [...prev, ack.message!]);
+            resolve();
+          } else {
+            reject(new Error(ack?.error || 'No se pudo enviar el mensaje privado.'));
+          }
+        }
+      );
+    });
+  };
+
+  const handleToggleMic = useCallback(() => {
+    setMediaSettings((prev) => {
+      const nextMic = !prev.micEnabled;
+      broadcastMediaState(nextMic, prev.camEnabled);
+      setSrAnnouncement(nextMic ? 'Micrófono activado.' : 'Micrófono silenciado.');
+      return { ...prev, micEnabled: nextMic };
+    });
+  }, [broadcastMediaState]);
+
+  const handleToggleCam = useCallback(() => {
+    setMediaSettings((prev) => {
+      const nextCam = !prev.camEnabled;
+      broadcastMediaState(prev.micEnabled, nextCam);
+      setSrAnnouncement(nextCam ? 'Cámara encendida.' : 'Cámara apagada.');
+      return { ...prev, camEnabled: nextCam };
+    });
+  }, [broadcastMediaState]);
+
+  const handleToggleSound = useCallback(() => {
+    setMediaSettings((prev) => {
+      const nextSound = !prev.soundEnabled;
+      setSrAnnouncement(nextSound ? 'Sonido de la reunión activado.' : 'Sonido de la reunión silenciado.');
+      return { ...prev, soundEnabled: nextSound };
+    });
+  }, []);
+
+  // WCAG 2.1.1 / 2.1.4: Alt-modified keyboard shortcuts for blind & keyboard-only users (T2/T3)
+  useEffect(() => {
+    const handleGlobalShortcuts = (e: KeyboardEvent) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey) return;
+      const key = e.key.toLowerCase();
+      if (key === 'm') {
+        e.preventDefault();
+        handleToggleMic();
+      } else if (key === 'v') {
+        e.preventDefault();
+        handleToggleCam();
+      } else if (key === 's') {
+        e.preventDefault();
+        handleToggleSound();
+      } else if (key === 'c') {
+        e.preventDefault();
+        setChatOpen((prev) => {
+          const next = !prev;
+          if (next) setUnreadChatCount(0);
+          setSrAnnouncement(next ? 'Panel de chat abierto.' : 'Panel de chat cerrado.');
+          return next;
+        });
+      } else if (key === 'l' && inCall && activeRoom) {
+        e.preventDefault();
+        exitCurrentChannel('Saliste del canal y de la reunión. Tu sesión sigue activa en CREW.');
+      }
+    };
+
+    window.addEventListener('keydown', handleGlobalShortcuts);
+    return () => window.removeEventListener('keydown', handleGlobalShortcuts);
+  }, [handleToggleMic, handleToggleCam, handleToggleSound, inCall, activeRoom, exitCurrentChannel]);
+
+  const handleUpdateSettings = (patch: Partial<MediaSettingsState>) => {
+    setMediaSettings((prev) => {
+      const next = { ...prev, ...patch };
+      if (patch.micEnabled !== undefined || patch.camEnabled !== undefined) {
+        broadcastMediaState(next.micEnabled, next.camEnabled);
+      }
+      return next;
+    });
+  };
+
+  const handleToggleMuteForMe = (uid: string) => {
+    setLocalPrefs((prev) => {
+      const current = prev[uid] || { mutedForMe: false, priority: false };
+      const nextMuted = !current.mutedForMe;
+      showToast(
+        nextMuted
+          ? 'Participante silenciado solo para ti.'
+          : 'Audio del participante restaurado para ti.'
+      );
+      return { ...prev, [uid]: { ...current, mutedForMe: nextMuted } };
+    });
+  };
+
+  const handleTogglePriority = (uid: string) => {
+    setLocalPrefs((prev) => {
+      const current = prev[uid] || { mutedForMe: false, priority: false };
+      const nextPriority = !current.priority;
+      showToast(
+        nextPriority ? 'Prioridad activada para este participante.' : 'Prioridad desactivada.'
+      );
+      return { ...prev, [uid]: { ...current, priority: nextPriority } };
+    });
+  };
+
+  const handleTogglePin = (uid: string) => {
+    setPinnedUid((prev) => {
+      const next = prev === uid ? null : uid;
+      showToast(next ? 'Participante fijado en la pantalla principal.' : 'Pin removido.');
+      return next;
+    });
+  };
+
+  const handleStartDirectMessage = (target: LiveParticipant) => {
+    setDmTarget(target);
+    setChatTab('dm');
+    setChatOpen(true);
+    setUnreadChatCount(0);
+  };
+
+  const handleSwitchAccount = async () => {
+    try {
+      const { needsOnboarding } = await loginWithGoogle();
+      if (needsOnboarding) navigate('/complete-profile');
+      else showToast('Cuenta cambiada correctamente.');
+    } catch {
+      await logout();
+      navigate('/login');
+    }
+  };
+
+  const handleCopyInvite = async () => {
+    if (!activeRoom) return;
+    try {
+      await navigator.clipboard.writeText(activeRoom.id);
+      setCopiedInvite(true);
+      setTimeout(() => setCopiedInvite(false), 1800);
+    } catch {
+      showToast(`Código de sala: ${activeRoom.id}`);
+    }
+  };
+
+  const trashTotalCount =
+    trashRooms.length +
+    (activeRoom?.subchannels.filter((s) => Boolean(s.deletedAt)).length || 0);
+
+  // Build centered ConfirmDialog copy dynamically
+  const confirmProps = useMemo(() => {
+    if (!pendingConfirm) return null;
+    switch (pendingConfirm.type) {
+      case 'logout':
+        return {
+          title: '¿Deseas cerrar sesión?',
+          description:
+            'Se cerrará tu sesión actual de CREW y se revocarán tus tokens activos en el servidor.',
+          secondaryNote: 'Tus canales, subcanales y mensajes permanecerán guardados de forma segura.',
+          confirmLabel: 'Sí, cerrar sesión',
+          variant: 'logout' as const,
+        };
+      case 'delete-room':
+        return {
+          title: `¿Eliminar el canal "${pendingConfirm.room.name}"?`,
+          description:
+            'La sala dejará de aparecer en los canales activos y se cerrará si estaba en curso.',
+          secondaryNote:
+            'Eliminado lógico: se guardará en la Papelera durante 30 días para que puedas restaurarla. Pasado 1 mes se eliminará definitivamente.',
+          confirmLabel: 'Mover a papelera',
+          variant: 'danger' as const,
+        };
+      case 'delete-subchannel':
+        return {
+          title: `¿Eliminar el subcanal #${pendingConfirm.subchannelId}?`,
+          description: 'El subcanal se ocultará de la lista izquierda de ramas.',
+          secondaryNote:
+            'Eliminado lógico: podrás restaurarlo desde la Papelera durante los próximos 30 días antes de su eliminación definitiva.',
+          confirmLabel: 'Eliminar subcanal',
+          variant: 'danger' as const,
+        };
+      case 'end-meeting':
+        return {
+          title: '¿Terminar la reunión para todos?',
+          description: `Como anfitrión, al confirmar se desconectará en tiempo real a todos los integrantes de "${pendingConfirm.room.name}".`,
+          secondaryNote:
+            'El historial del chat y los subcanales no se borrarán; podrás reabrir la sala más tarde.',
+          confirmLabel: 'Terminar para todos',
+          variant: 'warning' as const,
+        };
+    }
+  }, [pendingConfirm]);
 
   return (
-    <div className="relative min-h-screen w-full overflow-x-hidden bg-[#050b17] text-white flex flex-col">
-      <a href="#main-content" className="skip-link">
+    <div className="relative h-screen w-full overflow-hidden bg-[#050b17] text-white flex flex-col">
+      <a href="#main-workspace" className="skip-link">
         Saltar al contenido principal
       </a>
 
       <div
-        className="fixed inset-0 z-0 bg-cover bg-center bg-no-repeat scale-[1.03] blur-[2px] brightness-[0.70]"
+        className="fixed inset-0 z-0 bg-cover bg-center bg-no-repeat scale-[1.03] blur-[2px] brightness-[0.62]"
         style={{ backgroundImage: "url('/bg-office.jpg')" }}
         aria-hidden="true"
       />
@@ -122,198 +1012,276 @@ export default function DashboardPage() {
         className="fixed inset-0 z-0 pointer-events-none"
         style={{
           background:
-            'linear-gradient(180deg, rgba(4, 11, 26, 0.88) 0%, rgba(6, 16, 36, 0.82) 55%, rgba(4, 11, 26, 0.92) 100%)',
+            'linear-gradient(180deg, rgba(4, 11, 26, 0.90) 0%, rgba(6, 16, 36, 0.86) 55%, rgba(4, 11, 26, 0.94) 100%)',
         }}
         aria-hidden="true"
       />
 
-      <header className="relative z-20 w-full border-b border-white/[0.08] px-6 sm:px-8 lg:px-10 h-[66px] flex items-center justify-between">
-        <Link to="/dashboard" className="flex items-center gap-3 rounded-md">
-          <div className="w-[34px] h-[34px] rounded-[9px] bg-[#2f6df6] flex items-center justify-center shadow-[0_0_20px_rgba(47,109,246,0.45)]">
-            <Video className="w-[17px] h-[17px] text-white" strokeWidth={2.1} aria-hidden="true" />
+      {/* 1. TOP HEADER BAR (Avatar -> /profile | Name -> Modular menu | Logout -> Centered ConfirmDialog) */}
+      <WorkspaceTopBar
+        profile={profile}
+        pingStatus={pingStatus}
+        realtimeConnected={realtimeConnected}
+        mediaSettings={mediaSettings}
+        onOpenSettings={(tab) => {
+          setSettingsTab(tab);
+          setSettingsOpen(true);
+        }}
+        onSwitchAccount={handleSwitchAccount}
+        onLogout={() => setPendingConfirm({ type: 'logout' })}
+        onToggleMobileSidebar={() => setMobileSidebarOpen((prev) => !prev)}
+      />
+
+      {/* 2. TOP VOICE CHANNEL BUBBLES WITH CENTERED '+' BUTTON */}
+      <VoiceChannelBubbles
+        rooms={rooms}
+        activeRoomId={activeRoomId}
+        currentUid={profile?.uid || ''}
+        onSelectRoom={handleSelectRoom}
+        onOpenCreateModal={() => setCreateModalOpen(true)}
+      />
+
+      {/* 3. MAIN WORKSPACE BODY */}
+      <div id="main-workspace" className="relative z-10 flex-1 min-h-0 flex overflow-hidden">
+        <ChannelSidebar
+          activeRoom={activeRoom}
+          activeSubchannel={activeSubchannel}
+          participants={allParticipants}
+          currentUid={profile?.uid || ''}
+          trashCount={trashTotalCount}
+          mobileOpen={mobileSidebarOpen}
+          onCloseMobile={() => setMobileSidebarOpen(false)}
+          onSelectSubchannel={(sub) => {
+            setActiveSubchannel(sub);
+            setChatTab('room');
+          }}
+          onCreateSubchannel={handleCreateSubchannel}
+          onRequestDeleteSubchannel={(subId) => {
+            if (activeRoomId) {
+              setPendingConfirm({
+                type: 'delete-subchannel',
+                roomId: activeRoomId,
+                subchannelId: subId,
+              });
+            }
+          }}
+          onJoinByCode={handleJoinChannel}
+          onRequestDeleteRoom={(room) => setPendingConfirm({ type: 'delete-room', room })}
+          onOpenManageRoom={(tab) => {
+            setManageTab(tab);
+            setManageOpen(true);
+            if (tab === 'trash') void refreshTrash();
+          }}
+          onOpenCreateChannel={() => setCreateModalOpen(true)}
+        />
+
+        <main className="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
+          <div className="flex-1 min-h-0 flex overflow-hidden">
+            <VideoCallStage
+              activeRoom={activeRoom}
+              activeSubchannel={activeSubchannel}
+              inCall={inCall}
+              isHost={isHost}
+              participants={allParticipants}
+              pinnedUid={pinnedUid}
+              localPrefs={localPrefs}
+              localVideoStream={localVideoStream}
+              remoteStreams={remoteStreams}
+              peerStates={peerStates}
+              micStatus={micStatus}
+              micError={micError}
+              micLevel={micLevel}
+              isSpeaking={isSpeaking}
+              loopbackTest={loopbackTest}
+              remainingLabel={remainingMs !== null ? formatCountdown(remainingMs) : null}
+              isEndingSoon={isEndingSoon}
+              onTogglePin={handleTogglePin}
+              onToggleLoopbackTest={() => {
+                setLoopbackTest((prev) => {
+                  const next = !prev;
+                  showToast(
+                    next
+                      ? 'Prueba de voz activada: ahora te escucharás a ti mismo por tus altavoces.'
+                      : 'Prueba de voz desactivada.'
+                  );
+                  return next;
+                });
+              }}
+              onRetryMic={requestMicrophoneAgain}
+              onLeaveMeeting={() =>
+                exitCurrentChannel('Saliste del canal y de la reunión. Tu sesión sigue activa en CREW.')
+              }
+              onRejoinMeeting={() => {
+                setInCall(true);
+                showToast('Reconectando a la reunión...');
+              }}
+              onRequestEndMeeting={() => {
+                if (activeRoom) {
+                  setPendingConfirm({ type: 'end-meeting', room: activeRoom });
+                }
+              }}
+              onReopenMeeting={handleReopenMeeting}
+              onOpenManageRoom={(tab) => {
+                setManageTab(tab);
+                setManageOpen(true);
+                if (tab === 'trash') void refreshTrash();
+              }}
+              onOpenCreateChannel={() => setCreateModalOpen(true)}
+              copiedInvite={copiedInvite}
+              onCopyInvite={handleCopyInvite}
+            />
+
+            <ChatDrawer
+              open={chatOpen}
+              activeSubchannel={activeSubchannel}
+              activeTab={chatTab}
+              dmTarget={dmTarget}
+              roomMessages={roomMessages}
+              directMessages={directMessages}
+              currentUid={profile?.uid || ''}
+              roomConnected={Boolean(activeRoomId && inCall && realtimeConnected)}
+              loadingHistory={loadingHistory}
+              hasMoreHistory={roomMessages.length >= historyLimit && historyLimit < 100}
+              onLoadOlderMessages={() => setHistoryLimit((prev) => Math.min(100, prev + 50))}
+              onClose={() => setChatOpen(false)}
+              onChangeTab={setChatTab}
+              onSendRoomMessage={handleSendRoomMessage}
+              onSendDirectMessage={handleSendDirectMessage}
+            />
           </div>
-          <span className="text-[15.5px] font-extrabold tracking-[0.11em] text-white">CREW</span>
-        </Link>
 
-        <nav aria-label="Navegación de usuario" className="flex items-center gap-3">
-          {pingStatus && (
-            <div className="hidden lg:inline-flex items-center gap-2 rounded-full bg-white/[0.05] border border-white/[0.1] px-3 py-1 text-[11px] text-slate-200">
-              <span
-                className="w-2 h-2 rounded-full bg-[#4ade80] shadow-[0_0_8px_rgba(74,222,128,0.8)]"
-                aria-hidden="true"
-              />
-              <span>{pingStatus.message}</span>
-            </div>
-          )}
+          <WorkspaceBottomBar
+            participants={allParticipants}
+            currentUserIsHost={isHost}
+            pinnedUid={pinnedUid}
+            localPrefs={localPrefs}
+            mediaSettings={mediaSettings}
+            chatOpen={chatOpen}
+            unreadChatCount={unreadChatCount}
+            activeSubchannel={activeSubchannel}
+            onToggleMic={handleToggleMic}
+            onToggleCam={handleToggleCam}
+            onToggleSound={handleToggleSound}
+            onChangeOutputVolume={(outputVolume) =>
+              handleUpdateSettings({ outputVolume, soundEnabled: outputVolume > 0 })
+            }
+            onChangeMicVolume={(micVolume) => handleUpdateSettings({ micVolume })}
+            onOpenSettings={(tab) => {
+              setSettingsTab(tab);
+              setSettingsOpen(true);
+            }}
+            onToggleChat={() => {
+              setChatOpen((prev) => {
+                if (!prev) setUnreadChatCount(0);
+                return !prev;
+              });
+            }}
+            onStartDirectMessage={handleStartDirectMessage}
+            onToggleMuteForMe={handleToggleMuteForMe}
+            onTogglePriority={handleTogglePriority}
+            onTogglePin={handleTogglePin}
+            onHostActionNotice={(msg) => showToast(msg)}
+          />
+        </main>
+      </div>
 
-          <Link
-            to="/profile"
-            className="inline-flex items-center gap-2 rounded-[6px] border border-white/[0.12] bg-white/[0.04] hover:bg-white/[0.1] px-3 py-1.5 text-[12px] font-semibold text-white transition"
-          >
-            {profile?.avatarUrl ? (
-              <img
-                src={profile.avatarUrl}
-                alt={`Avatar de ${profile.username}`}
-                className="w-5 h-5 rounded-full object-cover"
-              />
-            ) : (
-              <UserIcon className="w-4 h-4 text-[#5a9bff]" aria-hidden="true" />
-            )}
-            <span>@{profile?.username}</span>
-          </Link>
+      {/* Dedicated WebRTC Remote <audio> Player (with autoplay unlock banner) */}
+      <RemoteAudioPlayer
+        participants={allParticipants}
+        remoteStreams={remoteStreams}
+        localPrefs={localPrefs}
+        soundEnabled={mediaSettings.soundEnabled}
+        outputVolume={mediaSettings.outputVolume}
+        selectedSpeakerId={mediaSettings.selectedSpeakerId}
+      />
 
-          <button
-            type="button"
-            onClick={logout}
-            className="inline-flex items-center gap-1.5 rounded-[6px] border border-white/[0.14] bg-white/[0.04] hover:bg-white/[0.1] px-3 py-1.5 text-[12px] font-semibold text-slate-200 transition cursor-pointer"
-          >
-            <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Cerrar sesión</span>
-          </button>
-        </nav>
-      </header>
+      {/* Dedicated Screen Reader ARIA Live Regions (WCAG 4.1.3 — polite & assertive) */}
+      <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
+        {srAnnouncement}
+      </div>
+      <div role="alert" aria-live="assertive" aria-atomic="true" className="sr-only">
+        {srUrgentAnnouncement}
+      </div>
 
-      <main id="main-content" className="relative z-10 flex-1 px-6 sm:px-8 lg:px-10 py-10">
-        <div className="w-full max-w-[1040px] mx-auto">
-          <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#8f9ef0]">
-            SALÓN DE ESTUDIO COLABORATIVO
-          </p>
-          <h1 className="mt-2 text-[32px] sm:text-[38px] font-bold tracking-[-0.02em]">
-            ¡Hola, <span className="text-[#5a9bff]">{profile?.fullName}</span>!
-          </h1>
-          <p className="mt-1.5 text-[13.5px] text-slate-300/85">
-            Autenticado mediante Firebase Auth · Datos gestionados exclusivamente por{' '}
-            <code>backend-api</code> en Firestore.
-          </p>
-
-          {/* Create & Join forms */}
-          <div className="mt-7 grid grid-cols-1 md:grid-cols-2 gap-4">
-            <form
-              onSubmit={handleCreateRoom}
-              className="rounded-[12px] bg-[#2e3138]/[0.96] border border-white/[0.08] p-5"
-            >
-              <h2 className="text-[15px] font-bold text-white flex items-center gap-2">
-                <Plus className="w-4 h-4 text-[#5a9bff]" aria-hidden="true" />
-                Crear sala privada
-              </h2>
-              <div className="mt-3 flex gap-2">
-                <label htmlFor="new-room-name" className="sr-only">
-                  Nombre de la nueva sala
-                </label>
-                <input
-                  id="new-room-name"
-                  type="text"
-                  value={newRoomName}
-                  onChange={(e) => setNewRoomName(e.target.value)}
-                  placeholder="Ej. Repaso Proyecto Integrador"
-                  className="flex-1 h-[39px] rounded-[4px] bg-[#1e1f22] px-3 text-[13px] text-white placeholder-[#7c8291] border border-transparent focus:border-[#5865f2] focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  className="h-[39px] px-4 rounded-[4px] bg-[#5865f2] hover:bg-[#4c58db] text-[12.5px] font-semibold text-white transition cursor-pointer"
-                >
-                  Crear
-                </button>
-              </div>
-            </form>
-
-            <form
-              onSubmit={handleJoinRoom}
-              className="rounded-[12px] bg-[#2e3138]/[0.96] border border-white/[0.08] p-5"
-            >
-              <h2 className="text-[15px] font-bold text-white flex items-center gap-2">
-                <Link2 className="w-4 h-4 text-[#5a9bff]" aria-hidden="true" />
-                Unirse a una sala por código
-              </h2>
-              <div className="mt-3 flex gap-2">
-                <label htmlFor="join-room-code" className="sr-only">
-                  Código de sala
-                </label>
-                <input
-                  id="join-room-code"
-                  type="text"
-                  value={joinCode}
-                  onChange={(e) => setJoinCode(e.target.value)}
-                  placeholder="Ej. crew-a1b2c3d4"
-                  className="flex-1 h-[39px] rounded-[4px] bg-[#1e1f22] px-3 text-[13px] text-white placeholder-[#7c8291] border border-transparent focus:border-[#5865f2] focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  className="h-[39px] px-4 rounded-[4px] bg-[#5865f2] hover:bg-[#4c58db] text-[12.5px] font-semibold text-white transition cursor-pointer"
-                >
-                  Unirse
-                </button>
-              </div>
-            </form>
-          </div>
-
-          {error && (
-            <p
-              role="alert"
-              className="mt-4 text-[12px] text-[#ffb3b8] bg-[#ef4444]/15 border border-[#e04f5f]/40 rounded-[6px] px-4 py-2.5"
-            >
-              {error}
-            </p>
-          )}
-          {notice && (
-            <p
-              role="status"
-              className="mt-4 inline-flex items-center gap-2 text-[12px] text-[#bbf7d0] bg-[#22c55e]/15 border border-[#22c55e]/35 rounded-[6px] px-4 py-2.5"
-            >
-              <ShieldCheck className="w-4 h-4 text-[#4ade80]" aria-hidden="true" />
-              <span>{notice}</span>
-            </p>
-          )}
-
-          {/* Rooms list */}
-          <section aria-labelledby="my-rooms-heading" className="mt-8">
-            <h2 id="my-rooms-heading" className="text-[16px] font-bold text-white">
-              Tus salas de estudio
-            </h2>
-            {loadingRooms ? (
-              <p className="mt-3 text-[13px] text-slate-300">Cargando salas...</p>
-            ) : rooms.length === 0 ? (
-              <div className="mt-3 rounded-[12px] bg-[#0c172c]/70 border border-white/[0.09] p-6 text-[13px] text-slate-300">
-                Aún no tienes salas. Crea una arriba o únete usando un código compartido.
-              </div>
-            ) : (
-              <ul className="mt-3 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 list-none p-0 m-0">
-                {rooms.map((room) => (
-                  <li
-                    key={room.id}
-                    className="rounded-[12px] bg-[#2e3138]/[0.96] border border-white/[0.08] p-5 flex flex-col justify-between gap-3"
-                  >
-                    <div>
-                      <div className="flex items-start justify-between gap-2">
-                        <h3 className="text-[15px] font-bold text-white">{room.name}</h3>
-                        {room.hostUid === profile?.uid && (
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteRoom(room.id)}
-                            aria-label={`Eliminar sala ${room.name}`}
-                            className="text-slate-400 hover:text-[#ff8088] transition cursor-pointer p-1"
-                          >
-                            <Trash2 className="w-4 h-4" aria-hidden="true" />
-                          </button>
-                        )}
-                      </div>
-                      <p className="mt-1 text-[11.5px] text-[#8f9ef0] font-mono">{room.id}</p>
-                    </div>
-
-                    <div className="flex items-center justify-between text-[11.5px] text-slate-300">
-                      <span className="inline-flex items-center gap-1.5">
-                        <Users className="w-3.5 h-3.5 text-[#5a9bff]" aria-hidden="true" />
-                        {room.participants.length} / {room.maxParticipants}
-                      </span>
-                      <span>Anfitrión: @{room.hostUsername}</span>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </section>
+      {/* Live status toast */}
+      {toast && (
+        <div
+          role={toast.type === 'error' ? 'alert' : 'status'}
+          aria-live="polite"
+          className={`fixed top-[128px] right-5 z-50 rounded-[8px] px-4 py-2.5 text-[12px] font-medium shadow-xl border animate-form-fade ${
+            toast.type === 'error'
+              ? 'bg-[#2e171c]/95 border-[#e04f5f]/60 text-[#ffb3b8]'
+              : 'bg-[#172136]/95 border-[#5a9bff]/45 text-slate-100'
+          }`}
+        >
+          {toast.text}
         </div>
-      </main>
+      )}
+
+      {/* 5-Minute Before-End Prompt (+30 min extension suggestion) */}
+      <MeetingEndingPrompt
+        visible={showEndingPrompt}
+        remainingFormatted={remainingMs !== null ? formatCountdown(remainingMs) : '05:00'}
+        isHost={isHost}
+        extending={extendingMeeting}
+        onExtend30Min={handleExtend30Min}
+        onLetFinish={() => {
+          if (activeRoom?.scheduledEndAt) {
+            setEndingPromptDismissedForEnd(activeRoom.scheduledEndAt);
+          }
+        }}
+        onEndNow={() => {
+          if (activeRoom) {
+            setEndingPromptDismissedForEnd(activeRoom.scheduledEndAt);
+            setPendingConfirm({ type: 'end-meeting', room: activeRoom });
+          }
+        }}
+      />
+
+      {/* Centered Confirmation Dialog (Logout, Soft Deletes, End Meeting) */}
+      {confirmProps && (
+        <ConfirmDialog
+          open={Boolean(pendingConfirm)}
+          title={confirmProps.title}
+          description={confirmProps.description}
+          secondaryNote={confirmProps.secondaryNote}
+          confirmLabel={confirmProps.confirmLabel}
+          variant={confirmProps.variant}
+          loading={confirmBusy}
+          onConfirm={handleConfirmPendingAction}
+          onCancel={() => setPendingConfirm(null)}
+        />
+      )}
+
+      {/* Room Management Modal: Whitelist, Live Schedule, 30-day Trash */}
+      <RoomManageModal
+        open={manageOpen}
+        initialTab={manageTab}
+        activeRoom={activeRoom}
+        trashRooms={trashRooms}
+        isHost={isHost}
+        onClose={() => setManageOpen(false)}
+        onUpdateRoom={handleUpdateRoom}
+        onRestoreRoom={handleRestoreRoom}
+        onRestoreSubchannel={handleRestoreSubchannel}
+      />
+
+      {/* Modular Device & App Settings Modal */}
+      <DeviceSettingsModal
+        open={settingsOpen}
+        initialTab={settingsTab}
+        settings={mediaSettings}
+        onUpdateSettings={handleUpdateSettings}
+        onClose={() => setSettingsOpen(false)}
+      />
+
+      {/* Create / Join Voice Channel Modal (with Whitelist & Schedule options) */}
+      <CreateChannelModal
+        open={createModalOpen}
+        onClose={() => setCreateModalOpen(false)}
+        onCreateChannel={handleCreateChannel}
+        onJoinChannel={handleJoinChannel}
+      />
     </div>
   );
 }

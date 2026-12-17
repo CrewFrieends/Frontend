@@ -30,9 +30,11 @@ import {
   fetchMyProfile,
   logoutBackendSession,
   registerUserProfile,
+  restoreMyAccount,
   updateMyProfile,
 } from '../services/api';
 import type {
+  DeactivatedRecoveryInfo,
   GoogleOnboardingPayload,
   RegisterFormPayload,
   UpdateProfilePayload,
@@ -44,6 +46,7 @@ interface AuthContextValue {
   profile: UserProfile | null;
   loading: boolean;
   needsOnboarding: boolean;
+  deactivatedInfo: DeactivatedRecoveryInfo | null;
   firebaseReady: boolean;
   getIdToken: () => Promise<string>;
   loginWithEmail: (email: string, password: string) => Promise<void>;
@@ -53,6 +56,7 @@ interface AuthContextValue {
   sendPasswordReset: (email: string) => Promise<void>;
   updateProfile: (payload: UpdateProfilePayload) => Promise<UserProfile>;
   deleteAccount: () => Promise<void>;
+  restoreAccount: () => Promise<void>;
   logout: () => Promise<void>;
 }
 
@@ -76,6 +80,12 @@ function mapFirebaseError(err: unknown): string {
       return 'Demasiados intentos fallidos. Espera unos minutos e intenta de nuevo.';
     case 'auth/popup-closed-by-user':
       return 'Cerraste la ventana de Google antes de completar el acceso.';
+    case 'auth/configuration-not-found':
+      return 'Firebase Authentication aún no está activado en tu proyecto. Ve a Firebase Console → Authentication → Comenzar y habilita Correo y Google.';
+    case 'auth/operation-not-allowed':
+      return 'Este método de acceso no está habilitado. Actívalo en Firebase Console → Authentication → Método de acceso.';
+    case 'auth/unauthorized-domain':
+      return 'Este dominio no está autorizado en Firebase Authentication (agrégalo en Authentication → Configuración → Dominios autorizados).';
     case 'auth/network-request-failed':
       return 'Error de conexión con Firebase Authentication. Revisa tu red.';
     default:
@@ -96,12 +106,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [needsOnboarding, setNeedsOnboarding] = useState(false);
+  const [deactivatedInfo, setDeactivatedInfo] = useState<DeactivatedRecoveryInfo | null>(null);
   const [loading, setLoading] = useState(isFirebaseClientConfigured);
 
   const syncProfileForUser = useCallback(async (fbUser: FirebaseUser | null) => {
     if (!fbUser) {
       setProfile(null);
       setNeedsOnboarding(false);
+      setDeactivatedInfo(null);
       return null;
     }
 
@@ -110,11 +122,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const loaded = await fetchMyProfile(idToken);
       setProfile(loaded);
       setNeedsOnboarding(false);
+      setDeactivatedInfo(null);
       return loaded;
     } catch (err) {
+      if (err instanceof ApiClientError && err.code === 'ACCOUNT_DEACTIVATED') {
+        setProfile(null);
+        setNeedsOnboarding(false);
+        setDeactivatedInfo(
+          err.recovery || {
+            deletedAt: new Date().toISOString(),
+            purgeAt: new Date(Date.now() + 30 * 86400_000).toISOString(),
+            daysRemaining: 30,
+            email: fbUser.email || '',
+            username: '',
+          }
+        );
+        return null;
+      }
       if (err instanceof ApiClientError && err.code === 'PROFILE_INCOMPLETE') {
         setProfile(null);
         setNeedsOnboarding(true);
+        setDeactivatedInfo(null);
         return null;
       }
       if (err instanceof ApiClientError && err.status === 401 && firebaseAuth) {
@@ -122,6 +150,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
       setProfile(null);
       setNeedsOnboarding(false);
+      setDeactivatedInfo(null);
       return null;
     }
   }, []);
@@ -274,6 +303,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setFirebaseUser(null);
     setProfile(null);
     setNeedsOnboarding(false);
+    setDeactivatedInfo(null);
+  }, [getIdToken]);
+
+  const restoreAccount = useCallback(async () => {
+    const idToken = await getIdToken();
+    const restored = await restoreMyAccount(idToken);
+    setProfile(restored);
+    setDeactivatedInfo(null);
+    setNeedsOnboarding(false);
   }, [getIdToken]);
 
   const logout = useCallback(async () => {
@@ -290,6 +328,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setFirebaseUser(null);
       setProfile(null);
       setNeedsOnboarding(false);
+      setDeactivatedInfo(null);
     }
   }, []);
 
@@ -299,6 +338,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       profile,
       loading,
       needsOnboarding,
+      deactivatedInfo,
       firebaseReady: isFirebaseClientConfigured,
       getIdToken,
       loginWithEmail,
@@ -308,6 +348,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       sendPasswordReset,
       updateProfile,
       deleteAccount,
+      restoreAccount,
       logout,
     }),
     [
@@ -315,6 +356,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       profile,
       loading,
       needsOnboarding,
+      deactivatedInfo,
       getIdToken,
       loginWithEmail,
       registerManual,
@@ -323,6 +365,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       sendPasswordReset,
       updateProfile,
       deleteAccount,
+      restoreAccount,
       logout,
     ]
   );

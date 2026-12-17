@@ -1,22 +1,34 @@
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import ProtectedRoute from './components/ProtectedRoute';
+import RouteAnnouncer from './components/RouteAnnouncer';
 import { AuthProvider } from './context/AuthContext';
 import AuthPage from './pages/AuthPage';
 import CompleteProfilePage from './pages/CompleteProfilePage';
 import DashboardPage from './pages/DashboardPage';
 import NotFoundPage from './pages/NotFoundPage';
 import ProfilePage from './pages/ProfilePage';
+import RestoreAccountPage from './pages/RestoreAccountPage';
 
 export default function App() {
   return (
     <BrowserRouter>
+      <RouteAnnouncer />
       <AuthProvider>
         <Routes>
           <Route path="/" element={<AuthPage />} />
           <Route path="/login" element={<AuthPage />} />
           <Route path="/complete-profile" element={<CompleteProfilePage />} />
+          <Route path="/restore-account" element={<RestoreAccountPage />} />
           <Route
             path="/dashboard"
+            element={
+              <ProtectedRoute>
+                <DashboardPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/salas/:roomId"
             element={
               <ProtectedRoute>
                 <DashboardPage />

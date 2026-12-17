@@ -9,7 +9,7 @@ import {
   Loader2,
   Plus,
 } from 'lucide-react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { ApiClientError } from '../services/api';
 import { processAvatarFile } from '../utils/avatar';
@@ -54,7 +54,15 @@ function GoogleIcon() {
 
 export default function AuthCard() {
   const navigate = useNavigate();
+  const location = useLocation();
   const { loginWithEmail, registerManual, loginWithGoogle, sendPasswordReset } = useAuth();
+
+  // US-03 / US-08: Return to requested private route after login (safe internal path only)
+  const rawFrom = (location.state as { from?: string } | null)?.from;
+  const redirectAfterAuth =
+    typeof rawFrom === 'string' && rawFrom.startsWith('/') && !rawFrom.startsWith('//')
+      ? rawFrom
+      : '/dashboard';
 
   const [mode, setMode] = useState<AuthMode>('login');
   const [avatarUrl, setAvatarUrl] = useState('');
@@ -67,6 +75,7 @@ export default function AuthCard() {
   const [showPassword, setShowPassword] = useState(false);
 
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
+  const [emailAlreadyRegistered, setEmailAlreadyRegistered] = useState(false);
   const [formError, setFormError] = useState('');
   const [statusMessage, setStatusMessage] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -85,6 +94,7 @@ export default function AuthCard() {
   const switchMode = (nextMode: AuthMode) => {
     setMode(nextMode);
     setFieldErrors({});
+    setEmailAlreadyRegistered(false);
     setFormError('');
     setStatusMessage('');
   };
@@ -92,7 +102,10 @@ export default function AuthCard() {
   const handleTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
     if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
       e.preventDefault();
-      switchMode(mode === 'login' ? 'register' : 'login');
+      const next = mode === 'login' ? 'register' : 'login';
+      switchMode(next);
+      const nextTabId = next === 'login' ? 'tab-login' : 'tab-register';
+      document.getElementById(nextTabId)?.focus();
     }
   };
 
@@ -193,6 +206,22 @@ export default function AuthCard() {
     const errors = validateFields();
     if (Object.keys(errors).length > 0) {
       setFieldErrors(errors);
+      // WCAG 3.3.1: Move keyboard & screen-reader focus directly to the FIRST invalid field
+      const fieldIdOrder: Array<[keyof FieldErrors, string]> = [
+        ['avatarUrl', 'crew-avatar-btn'],
+        ['firstName', 'crew-first-name'],
+        ['lastName', 'crew-last-name'],
+        ['username', 'crew-username'],
+        ['email', 'crew-email'],
+        ['password', 'crew-password'],
+        ['confirmPassword', 'crew-confirm-password'],
+      ];
+      const firstInvalid = fieldIdOrder.find(([key]) => Boolean(errors[key]));
+      if (firstInvalid) {
+        window.setTimeout(() => {
+          document.getElementById(firstInvalid[1])?.focus();
+        }, 0);
+      }
       return;
     }
 
@@ -209,7 +238,7 @@ export default function AuthCard() {
 
       if (mode === 'login') {
         await loginWithEmail(email, password);
-        navigate('/dashboard');
+        navigate(redirectAfterAuth, { replace: true });
         return;
       }
 
@@ -221,8 +250,9 @@ export default function AuthCard() {
         password,
         avatarUrl,
       });
-      navigate('/dashboard');
+      navigate(redirectAfterAuth, { replace: true });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'No fue posible completar la solicitud.';
       if (err instanceof ApiClientError && err.details) {
         const mapped: FieldErrors = {};
         if (err.details.avatarUrl?.[0]) mapped.avatarUrl = err.details.avatarUrl[0];
@@ -231,8 +261,21 @@ export default function AuthCard() {
         if (err.details.username?.[0]) mapped.username = err.details.username[0];
         if (err.details.email?.[0]) mapped.email = err.details.email[0];
         setFieldErrors(mapped);
+      } else if (err instanceof ApiClientError && err.code === 'USERNAME_TAKEN') {
+        setFieldErrors({ username: msg });
+        window.setTimeout(() => document.getElementById('crew-username')?.focus(), 0);
+        return;
+      } else if (
+        mode === 'register' &&
+        msg.toLowerCase().includes('ya existe una cuenta registrada con este correo')
+      ) {
+        // US-01: Show inline error next to email, preserve typed input, and offer switch to login
+        setFieldErrors({ email: msg });
+        setEmailAlreadyRegistered(true);
+        window.setTimeout(() => document.getElementById('crew-email')?.focus(), 0);
+        return;
       }
-      setFormError(err instanceof Error ? err.message : 'No fue posible completar la solicitud.');
+      setFormError(msg);
     } finally {
       setIsSubmitting(false);
     }
@@ -240,12 +283,17 @@ export default function AuthCard() {
 
   const handleGoogleClick = async () => {
     setFieldErrors({});
+    setEmailAlreadyRegistered(false);
     setFormError('');
     setStatusMessage('');
     setIsSubmitting(true);
     try {
       const { needsOnboarding } = await loginWithGoogle();
-      navigate(needsOnboarding ? '/complete-profile' : '/dashboard');
+      if (needsOnboarding) {
+        navigate('/complete-profile', { state: { from: redirectAfterAuth }, replace: true });
+      } else {
+        navigate(redirectAfterAuth, { replace: true });
+      }
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Error al iniciar sesión con Google.');
     } finally {
@@ -388,6 +436,8 @@ export default function AuthCard() {
                   ref={fileInputRef}
                   id="crew-avatar-input"
                   type="file"
+                  tabIndex={-1}
+                  aria-label="Seleccionar imagen de avatar en formato JPG, PNG o WebP"
                   accept="image/jpeg,image/png,image/webp"
                   onChange={handleAvatarChange}
                   className="sr-only"
@@ -395,8 +445,10 @@ export default function AuthCard() {
                 />
 
                 <button
+                  id="crew-avatar-btn"
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
+                  aria-describedby={fieldErrors.avatarUrl ? 'err-avatar' : 'hint-avatar'}
                   aria-label={
                     avatarUrl
                       ? 'Cambiar imagen de avatar'
@@ -463,7 +515,7 @@ export default function AuthCard() {
                     clearFieldError('firstName');
                   }}
                   placeholder="Tus nombres"
-                  className={`w-full mt-1.5 h-[38px] rounded-[4px] bg-[#1e1f22] px-3 text-[12.5px] text-white placeholder-[#7c8291] border ${inputBorder(
+                  className={`w-full mt-1.5 h-[38px] rounded-[4px] bg-[#1e1f22] px-3 text-[12.5px] text-white placeholder-[#9ca3b5] border ${inputBorder(
                     fieldErrors.firstName
                   )} focus:outline-none transition disabled:opacity-60`}
                 />
@@ -495,7 +547,7 @@ export default function AuthCard() {
                     clearFieldError('lastName');
                   }}
                   placeholder="Tus apellidos"
-                  className={`w-full mt-1.5 h-[38px] rounded-[4px] bg-[#1e1f22] px-3 text-[12.5px] text-white placeholder-[#7c8291] border ${inputBorder(
+                  className={`w-full mt-1.5 h-[38px] rounded-[4px] bg-[#1e1f22] px-3 text-[12.5px] text-white placeholder-[#9ca3b5] border ${inputBorder(
                     fieldErrors.lastName
                   )} focus:outline-none transition disabled:opacity-60`}
                 />
@@ -534,7 +586,7 @@ export default function AuthCard() {
                     clearFieldError('username');
                   }}
                   placeholder="usuario_unico"
-                  className={`w-full h-[38px] rounded-[4px] bg-[#1e1f22] pl-8 pr-3 text-[12.5px] text-white placeholder-[#7c8291] border ${inputBorder(
+                  className={`w-full h-[38px] rounded-[4px] bg-[#1e1f22] pl-8 pr-3 text-[12.5px] text-white placeholder-[#9ca3b5] border ${inputBorder(
                     fieldErrors.username
                   )} focus:outline-none transition disabled:opacity-60`}
                 />
@@ -572,16 +624,26 @@ export default function AuthCard() {
             onChange={(e) => {
               setEmail(e.target.value);
               clearFieldError('email');
+              setEmailAlreadyRegistered(false);
             }}
             placeholder="tu@correo.com"
-            className={`w-full mt-1.5 h-[39px] rounded-[4px] bg-[#1e1f22] px-3.5 text-[13px] text-white placeholder-[#7c8291] border ${inputBorder(
+            className={`w-full mt-1.5 h-[39px] rounded-[4px] bg-[#1e1f22] px-3.5 text-[13px] text-white placeholder-[#9ca3b5] border ${inputBorder(
               fieldErrors.email
             )} focus:outline-none transition disabled:opacity-60`}
           />
           {fieldErrors.email && (
-            <p id="err-email" role="alert" className="mt-1 text-[11px] text-[#ff8088]">
-              {fieldErrors.email}
-            </p>
+            <div id="err-email" role="alert" className="mt-1 text-[11px] text-[#ff8088]">
+              <span>{fieldErrors.email}</span>
+              {emailAlreadyRegistered && (
+                <button
+                  type="button"
+                  onClick={() => switchMode('login')}
+                  className="ml-1.5 min-h-[24px] inline-flex items-center font-semibold text-[#38bdf8] hover:underline cursor-pointer"
+                >
+                  Ir a iniciar sesión
+                </button>
+              )}
+            </div>
           )}
         </div>
 
@@ -599,7 +661,7 @@ export default function AuthCard() {
                 <button
                   type="button"
                   onClick={() => switchMode('forgot')}
-                  className="text-[11px] font-medium text-[#38bdf8] hover:underline cursor-pointer"
+                  className="min-h-[24px] inline-flex items-center px-1 -mr-1 text-[11px] font-medium text-[#38bdf8] hover:underline cursor-pointer rounded-sm"
                 >
                   ¿La olvidaste?
                 </button>
@@ -621,7 +683,7 @@ export default function AuthCard() {
                   clearFieldError('password');
                 }}
                 placeholder="Mínimo 6 caracteres"
-                className={`w-full h-[39px] rounded-[4px] bg-[#1e1f22] pl-3.5 pr-10 text-[13px] text-white placeholder-[#7c8291] border ${inputBorder(
+                className={`w-full h-[39px] rounded-[4px] bg-[#1e1f22] pl-3.5 pr-10 text-[13px] text-white placeholder-[#9ca3b5] border ${inputBorder(
                   fieldErrors.password
                 )} focus:outline-none transition disabled:opacity-60`}
               />
@@ -630,7 +692,7 @@ export default function AuthCard() {
                 onClick={() => setShowPassword((prev) => !prev)}
                 aria-label={showPassword ? 'Ocultar contraseña' : 'Mostrar contraseña'}
                 aria-pressed={showPassword}
-                className="absolute right-3 top-1/2 -translate-y-1/2 text-[#9ea3b0] hover:text-white transition cursor-pointer"
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 min-w-[28px] min-h-[28px] flex items-center justify-center rounded text-[#9ea3b0] hover:text-white hover:bg-white/[0.06] transition cursor-pointer"
               >
                 {showPassword ? (
                   <EyeOff className="w-[16px] h-[16px]" strokeWidth={1.85} aria-hidden="true" />
@@ -670,7 +732,7 @@ export default function AuthCard() {
                 clearFieldError('confirmPassword');
               }}
               placeholder="Escribe nuevamente tu contraseña"
-              className={`w-full mt-1.5 h-[39px] rounded-[4px] bg-[#1e1f22] px-3.5 text-[13px] text-white placeholder-[#7c8291] border ${inputBorder(
+              className={`w-full mt-1.5 h-[39px] rounded-[4px] bg-[#1e1f22] px-3.5 text-[13px] text-white placeholder-[#9ca3b5] border ${inputBorder(
                 fieldErrors.confirmPassword
               )} focus:outline-none transition disabled:opacity-60`}
             />

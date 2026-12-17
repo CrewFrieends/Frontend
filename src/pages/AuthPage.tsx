@@ -5,7 +5,11 @@ import HeroSection from '../components/HeroSection';
 import { useAuth } from '../context/AuthContext';
 
 export default function AuthPage() {
-  const { firebaseUser, profile, needsOnboarding, loading } = useAuth();
+  const { firebaseUser, profile, needsOnboarding, deactivatedInfo, loading } = useAuth();
+
+  if (!loading && firebaseUser && deactivatedInfo) {
+    return <Navigate to="/restore-account" replace />;
+  }
 
   if (!loading && firebaseUser && needsOnboarding) {
     return <Navigate to="/complete-profile" replace />;
