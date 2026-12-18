@@ -17,6 +17,7 @@ import { useAuth } from '../context/AuthContext';
 import { useLocalMedia } from '../hooks/useLocalMedia';
 import { useWebRTC } from '../hooks/useWebRTC';
 import {
+  API_BASE_URL,
   createRoom,
   createSubchannel,
   endRoomMeeting,
@@ -153,6 +154,11 @@ export default function DashboardPage() {
   const mediaRef = useRef(mediaSettings);
   const autoEndedKeyRef = useRef<string | null>(null);
   const initialRoomsLoadedRef = useRef(false);
+  const lastRoomRefreshRef = useRef(0);
+  const roomsRef = useRef<StudyRoom[]>(rooms);
+  const activeRoomIdRef = useRef<string | null>(activeRoomId);
+  const routeRoomIdRef = useRef<string | undefined>(routeRoomId);
+  const profileUid = profile?.uid || null;
 
   useEffect(() => {
     chatOpenRef.current = chatOpen;
@@ -163,6 +169,15 @@ export default function DashboardPage() {
   useEffect(() => {
     mediaRef.current = mediaSettings;
   }, [mediaSettings]);
+  useEffect(() => {
+    roomsRef.current = rooms;
+  }, [rooms]);
+  useEffect(() => {
+    activeRoomIdRef.current = activeRoomId;
+  }, [activeRoomId]);
+  useEffect(() => {
+    routeRoomIdRef.current = routeRoomId;
+  }, [routeRoomId]);
 
   const showToast = useCallback((text: string, type: 'info' | 'error' = 'info') => {
     setToast({ type, text });
@@ -173,7 +188,7 @@ export default function DashboardPage() {
     }
   }, []);
 
-  // Cleanly exits the active voice channel, shuts down mic/cam/WebRTC, and returns to neutral dashboard
+  // Cleanly exits the active voice channel, shuts down mic/cam/WebRTC, and returns to neutral /dashboard URL
   const exitCurrentChannel = useCallback(
     (notice?: string) => {
       setLoopbackTest(false);
@@ -187,15 +202,26 @@ export default function DashboardPage() {
       setChatOpen(false);
       setUnreadChatCount(0);
       setRemainingMs(null);
-      if (routeRoomId) {
+      if (routeRoomIdRef.current) {
         navigate('/dashboard', { replace: true });
       }
       if (notice) {
         showToast(notice);
       }
     },
-    [navigate, routeRoomId, showToast]
+    [navigate, showToast]
   );
+
+  const exitCurrentChannelRef = useRef(exitCurrentChannel);
+  useEffect(() => {
+    exitCurrentChannelRef.current = exitCurrentChannel;
+  }, [exitCurrentChannel]);
+
+  const emitRoomSync = useCallback((roomId: string) => {
+    if (socketRef.current?.connected) {
+      socketRef.current.emit('room:sync', { roomId });
+    }
+  }, []);
 
   useEffect(() => {
     if (!toast) return;
@@ -220,9 +246,22 @@ export default function DashboardPage() {
     }
   }, [getIdToken]);
 
-  // Initial load: Firestore ping + active rooms + soft-deleted trash rooms
+  // 1. Initial & per-account load: Firestore ping + active rooms + soft-deleted trash rooms
   useEffect(() => {
+    if (!profileUid) return;
     let active = true;
+    initialRoomsLoadedRef.current = false;
+
+    // Immediately clear any stale data from a previous account
+    setRooms([]);
+    setTrashRooms([]);
+    setActiveRoomId(null);
+    setRemoteParticipants([]);
+    setRoomMessages([]);
+    setDirectMessages([]);
+    setLocalPrefs({});
+    setPinnedUid(null);
+    setDmTarget(null);
 
     pingFirestoreViaApi()
       .then((res) => {
@@ -238,22 +277,24 @@ export default function DashboardPage() {
         ]);
         if (!active) return;
 
-        // US-08: Direct link /salas/:roomId auto-joins and selects the requested room
         let nextRooms = loadedRooms;
+        const targetRouteId = routeRoomIdRef.current?.trim() || null;
         let initialSelectedId: string | null = loadedRooms[0]?.id || null;
-        if (routeRoomId) {
-          const cleanId = routeRoomId.trim();
-          const alreadyMember = loadedRooms.find((r) => r.id === cleanId);
+
+        // US-08: Direct link /salas/:roomId auto-joins and selects the requested room
+        if (targetRouteId) {
+          const alreadyMember = loadedRooms.find((r) => r.id === targetRouteId);
           if (alreadyMember) {
             initialSelectedId = alreadyMember.id;
           } else {
             try {
-              const joined = await joinRoom(token, cleanId);
+              const joined = await joinRoom(token, targetRouteId);
               if (!active) return;
               nextRooms = [joined, ...loadedRooms];
               initialSelectedId = joined.id;
               showToast(`Ingresaste a la sala "${joined.name}" por enlace directo.`);
             } catch (joinErr) {
+              initialSelectedId = loadedRooms[0]?.id || null;
               if (active) {
                 showToast(
                   joinErr instanceof Error
@@ -261,6 +302,7 @@ export default function DashboardPage() {
                     : 'No fue posible abrir la sala del enlace.',
                   'error'
                 );
+                navigate('/dashboard', { replace: true });
               }
             }
           }
@@ -268,13 +310,20 @@ export default function DashboardPage() {
 
         setRooms(nextRooms);
         setTrashRooms(deletedRooms);
-        if (routeRoomId && initialSelectedId) {
-          setActiveRoomId(initialSelectedId);
-          setInCall(true);
-        } else if (!initialRoomsLoadedRef.current && initialSelectedId) {
-          setActiveRoomId((prev) => prev || initialSelectedId);
-        }
+        lastRoomRefreshRef.current = Date.now();
         initialRoomsLoadedRef.current = true;
+
+        if (initialSelectedId) {
+          const selectedRoom = nextRooms.find((r) => r.id === initialSelectedId);
+          setActiveRoomId(initialSelectedId);
+          setActiveSubchannel(
+            selectedRoom?.subchannels?.find((s) => !s.deletedAt)?.name || 'general'
+          );
+          setInCall(selectedRoom ? selectedRoom.meetingStatus !== 'ended' : true);
+          if (targetRouteId !== initialSelectedId) {
+            navigate(`/salas/${encodeURIComponent(initialSelectedId)}`, { replace: true });
+          }
+        }
       })
       .catch((err) => {
         if (active) {
@@ -288,7 +337,83 @@ export default function DashboardPage() {
     return () => {
       active = false;
     };
-  }, [getIdToken, showToast, routeRoomId]);
+  }, [profileUid, getIdToken, showToast, navigate]);
+
+  // 2. React cleanly when browser URL /salas/:roomId changes (Back/Forward or direct link)
+  useEffect(() => {
+    if (!initialRoomsLoadedRef.current || !profileUid) return;
+    if (!routeRoomId) {
+      if (activeRoomIdRef.current) {
+        setActiveRoomId(null);
+        setInCall(false);
+      }
+      return;
+    }
+
+    const cleanId = routeRoomId.trim();
+    if (cleanId === activeRoomIdRef.current) return;
+
+    const existing = roomsRef.current.find((r) => r.id === cleanId);
+    if (existing) {
+      setActiveRoomId(existing.id);
+      setActiveSubchannel(existing.subchannels?.find((s) => !s.deletedAt)?.name || 'general');
+      setInCall(existing.meetingStatus !== 'ended');
+      setPinnedUid(null);
+      setDmTarget(null);
+      return;
+    }
+
+    let cancelled = false;
+    getIdToken()
+      .then((token) => joinRoom(token, cleanId))
+      .then((joined) => {
+        if (cancelled) return;
+        setRooms((prev) =>
+          prev.some((r) => r.id === joined.id)
+            ? prev.map((r) => (r.id === joined.id ? joined : r))
+            : [joined, ...prev]
+        );
+        setActiveRoomId(joined.id);
+        setActiveSubchannel(joined.subchannels?.find((s) => !s.deletedAt)?.name || 'general');
+        setInCall(joined.meetingStatus !== 'ended');
+        showToast(`Te uniste al canal "${joined.name}".`);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          showToast(
+            err instanceof Error ? err.message : 'No fue posible abrir esa sala.',
+            'error'
+          );
+          navigate('/dashboard', { replace: true });
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [routeRoomId, profileUid, getIdToken, showToast, navigate]);
+
+  // 3. Auto-refresh rooms list silently when user returns to tab (zero manual reload!)
+  useEffect(() => {
+    if (!profileUid) return;
+    const handleVisibility = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (Date.now() - lastRoomRefreshRef.current < 15_000) return;
+      lastRoomRefreshRef.current = Date.now();
+      void getIdToken()
+        .then(async (token) => {
+          const [freshRooms, freshTrash] = await Promise.all([
+            listRooms(token),
+            listTrashRooms(token).catch(() => []),
+          ]);
+          setRooms(freshRooms);
+          setTrashRooms(freshTrash);
+        })
+        .catch(() => {});
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => document.removeEventListener('visibilitychange', handleVisibility);
+  }, [profileUid, getIdToken]);
 
   // Reset history page size when switching room or #subchannel
   useEffect(() => {
@@ -348,9 +473,21 @@ export default function DashboardPage() {
     onCameraError: handleCameraError,
   });
 
-  // Connect authenticated Socket.IO client while user is actively in a meeting
+  // Keep Render Free Tier awake while an active call is running (every 4 minutes)
   useEffect(() => {
-    if (!activeRoomId || !profile || !inCall || activeRoom?.meetingStatus === 'ended') {
+    if (!isCallActive) return;
+    const keepAlive = () => {
+      void fetch(`${REALTIME_BASE_URL}/health`, { method: 'GET', mode: 'cors' }).catch(() => {});
+      void fetch(`${API_BASE_URL}/health`, { method: 'GET', mode: 'cors' }).catch(() => {});
+    };
+    const timer = window.setInterval(keepAlive, 4 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [isCallActive]);
+
+  // Connect authenticated Socket.IO client while user is actively in a meeting
+  // Uses stable primitive deps (`profileUid`) + dynamic fresh-token auth so it NEVER drops randomly!
+  useEffect(() => {
+    if (!activeRoomId || !profileUid || !inCall || activeRoom?.meetingStatus === 'ended') {
       setRealtimeConnected(false);
       setActiveSocket(null);
       setIceServersReady(false);
@@ -362,12 +499,21 @@ export default function DashboardPage() {
     let socket: Socket | null = null;
 
     getIdToken()
-      .then((token) => {
+      .then((initialToken) => {
         if (disposed) return;
 
         socket = io(REALTIME_BASE_URL, {
           transports: ['websocket', 'polling'],
-          auth: { token },
+          reconnection: true,
+          reconnectionAttempts: Infinity,
+          reconnectionDelay: 1000,
+          reconnectionDelayMax: 5000,
+          timeout: 20_000,
+          auth: (cb) => {
+            getIdToken()
+              .then((freshToken) => cb({ token: freshToken }))
+              .catch(() => cb({ token: initialToken }));
+          },
         });
         socketRef.current = socket;
         setActiveSocket(socket);
@@ -398,7 +544,7 @@ export default function DashboardPage() {
               if (Array.isArray(ack.participants)) {
                 const safePeers = ack.participants
                   .map((p) => normalizeLiveParticipant(p))
-                  .filter((p): p is LiveParticipant => Boolean(p && p.uid !== profile.uid));
+                  .filter((p): p is LiveParticipant => Boolean(p && p.uid !== profileUid));
                 setRemoteParticipants(safePeers);
               }
             }
@@ -407,20 +553,21 @@ export default function DashboardPage() {
 
         socket.on('connect_error', (err: Error) => {
           setRealtimeConnected(false);
-          setIceServersReady(false);
           if (err?.message?.includes('UNAUTHORIZED')) {
             showToast('No se pudo validar tu sesión en el servidor de tiempo real.', 'error');
           }
         });
 
-        socket.on('disconnect', () => {
+        socket.on('disconnect', (reason: string) => {
           setRealtimeConnected(false);
-          setIceServersReady(false);
+          if (!disposed && reason === 'io server disconnect') {
+            socket?.connect();
+          }
         });
 
         socket.on('room:user-joined', (payload: { participant: LiveParticipant }) => {
           const normalized = normalizeLiveParticipant(payload?.participant);
-          if (!normalized || normalized.uid === profile.uid) return;
+          if (!normalized || normalized.uid === profileUid) return;
           setRemoteParticipants((prev) => {
             const filtered = prev.filter(
               (p) => p.uid !== normalized.uid && p.socketId !== normalized.socketId
@@ -449,6 +596,16 @@ export default function DashboardPage() {
           }
         );
 
+        // Live sync of room edits (name, whitelist, subchannels, participant count) across ALL peers
+        socket.on('room:updated', (payload: { roomId: string; room?: Partial<StudyRoom> }) => {
+          if (!payload?.roomId || !payload.room) return;
+          setRooms((prev) =>
+            prev.map((existing) =>
+              existing.id === payload.roomId ? { ...existing, ...payload.room } : existing
+            )
+          );
+        });
+
         // Live sync when host ends meeting for EVERYONE (exits current channel immediately)
         socket.on('room:ended', (payload: { roomId: string; reason?: string }) => {
           setRooms((prev) =>
@@ -458,7 +615,7 @@ export default function DashboardPage() {
                 : r
             )
           );
-          exitCurrentChannel(payload.reason || 'El anfitrión finalizó la reunión.');
+          exitCurrentChannelRef.current(payload.reason || 'El anfitrión finalizó la reunión.');
         });
 
         // Live sync when host updates schedule or extends +30 minutes!
@@ -499,10 +656,10 @@ export default function DashboardPage() {
               prev.some((existing) => existing.id === msg.id) ? prev : [...prev, msg]
             );
           }
-          if (msg.senderUid !== profile.uid) {
+          if (msg.senderUid !== profileUid) {
             setSrAnnouncement(`Nuevo mensaje en #${msgSub} de @${msg.senderUsername}: ${msg.content}`);
           }
-          if (!chatOpenRef.current && msg.senderUid !== profile.uid) {
+          if (!chatOpenRef.current && msg.senderUid !== profileUid) {
             setUnreadChatCount((c) => c + 1);
           }
         });
@@ -533,7 +690,7 @@ export default function DashboardPage() {
       setIceServersReady(false);
       setRemoteParticipants([]);
     };
-  }, [activeRoomId, activeRoom?.meetingStatus, inCall, profile, getIdToken, showToast, exitCurrentChannel]);
+  }, [activeRoomId, activeRoom?.meetingStatus, inCall, profileUid, getIdToken, showToast]);
 
   // Real-time WebRTC P2P video/audio hook (Zero-glare negotiation + ICE queueing + auto ICE restart)
   const { remoteStreams, peerStates, peerDiagnostics, reconnectPeer } = useWebRTC({
@@ -649,6 +806,7 @@ export default function DashboardPage() {
     setInCall(room.meetingStatus !== 'ended');
     setPinnedUid(null);
     setDmTarget(null);
+    navigate(`/salas/${encodeURIComponent(room.id)}`);
   };
 
   const handleCreateChannel = async (payload: CreateRoomPayload) => {
@@ -658,6 +816,7 @@ export default function DashboardPage() {
     setActiveRoomId(created.id);
     setActiveSubchannel(created.subchannels?.[0]?.name || 'general');
     setInCall(true);
+    navigate(`/salas/${encodeURIComponent(created.id)}`);
     showToast(`Canal "${created.name}" creado (${created.id}).`);
   };
 
@@ -673,6 +832,7 @@ export default function DashboardPage() {
       setActiveRoomId(joined.id);
       setActiveSubchannel(joined.subchannels?.find((s) => !s.deletedAt)?.name || 'general');
       setInCall(joined.meetingStatus !== 'ended');
+      navigate(`/salas/${encodeURIComponent(joined.id)}`);
       showToast(`Te uniste al canal "${joined.name}".`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'No fue posible unirse a la sala.', 'error');
@@ -684,6 +844,7 @@ export default function DashboardPage() {
     const token = await getIdToken();
     const updated = await updateRoom(token, roomId, patch);
     setRooms((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+    emitRoomSync(updated.id);
 
     if (
       (patch.scheduleMode !== undefined || patch.scheduledEndAt !== undefined) &&
@@ -742,6 +903,7 @@ export default function DashboardPage() {
     const updatedRoom = await createSubchannel(token, activeRoomId, name);
     setRooms((prev) => prev.map((r) => (r.id === updatedRoom.id ? updatedRoom : r)));
     setActiveSubchannel(name);
+    emitRoomSync(updatedRoom.id);
     showToast(`Subcanal #${name} creado.`);
   };
 
@@ -753,6 +915,7 @@ export default function DashboardPage() {
       setRooms((prev) => [restored, ...prev]);
       setActiveRoomId(restored.id);
       setInCall(true);
+      navigate(`/salas/${encodeURIComponent(restored.id)}`);
       showToast(`Canal "${restored.name}" restaurado desde la papelera.`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'No se pudo restaurar el canal.', 'error');
@@ -764,6 +927,7 @@ export default function DashboardPage() {
       const token = await getIdToken();
       const updated = await restoreSubchannel(token, roomId, subchannelId);
       setRooms((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+      emitRoomSync(updated.id);
       showToast(`Subcanal #${subchannelId} restaurado.`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'No se pudo restaurar el subcanal.', 'error');
@@ -809,6 +973,7 @@ export default function DashboardPage() {
         if (activeSubchannel === pendingConfirm.subchannelId) {
           setActiveSubchannel('general');
         }
+        emitRoomSync(updated.id);
         showToast(`Subcanal #${pendingConfirm.subchannelId} movido a la papelera por 30 días.`);
       }
 
@@ -968,12 +1133,17 @@ export default function DashboardPage() {
 
   const handleSwitchAccount = async () => {
     try {
+      exitCurrentChannel();
       const { needsOnboarding } = await loginWithGoogle();
-      if (needsOnboarding) navigate('/complete-profile');
-      else showToast('Cuenta cambiada correctamente.');
+      if (needsOnboarding) {
+        navigate('/complete-profile', { replace: true });
+      } else {
+        navigate('/dashboard', { replace: true });
+        showToast('Cuenta cambiada correctamente.');
+      }
     } catch {
       await logout();
-      navigate('/login');
+      navigate('/login', { replace: true });
     }
   };
 

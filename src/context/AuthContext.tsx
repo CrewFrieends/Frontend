@@ -250,16 +250,32 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       const cred = await signInWithPopup(auth, googleAuthProvider);
       setFirebaseUser(cred.user);
-      const idToken = await cred.user.getIdToken();
+      const idToken = await cred.user.getIdToken(true);
       try {
         const existingProfile = await fetchMyProfile(idToken);
         setProfile(existingProfile);
         setNeedsOnboarding(false);
+        setDeactivatedInfo(null);
         return { needsOnboarding: false };
       } catch (err) {
+        if (err instanceof ApiClientError && err.code === 'ACCOUNT_DEACTIVATED') {
+          setProfile(null);
+          setNeedsOnboarding(false);
+          setDeactivatedInfo(
+            err.recovery || {
+              deletedAt: new Date().toISOString(),
+              purgeAt: new Date(Date.now() + 30 * 86400_000).toISOString(),
+              daysRemaining: 30,
+              email: cred.user.email || '',
+              username: '',
+            }
+          );
+          return { needsOnboarding: false };
+        }
         if (err instanceof ApiClientError && err.code === 'PROFILE_INCOMPLETE') {
           setProfile(null);
           setNeedsOnboarding(true);
+          setDeactivatedInfo(null);
           return { needsOnboarding: true };
         }
         throw err;
@@ -289,6 +305,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     async (payload: UpdateProfilePayload) => {
       const idToken = await getIdToken();
       const updated = await updateMyProfile(idToken, payload);
+      if (payload.email && firebaseAuth?.currentUser) {
+        try {
+          await firebaseAuth.currentUser.reload();
+          await firebaseAuth.currentUser.getIdToken(true);
+        } catch {
+          // Keep updated profile state even if token reload is deferred
+        }
+      }
       setProfile(updated);
       return updated;
     },

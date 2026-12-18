@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { Fragment, type ReactNode } from 'react';
 import { Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 
@@ -31,5 +31,6 @@ export default function ProtectedRoute({ children }: { children: ReactNode }) {
     return <Navigate to="/complete-profile" state={{ from }} replace />;
   }
 
-  return <>{children}</>;
+  // Keyed by profile.uid so switching accounts immediately unmounts previous user's state & sockets
+  return <Fragment key={profile.uid}>{children}</Fragment>;
 }

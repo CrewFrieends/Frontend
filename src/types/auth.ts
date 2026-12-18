@@ -149,6 +149,7 @@ export interface UpdateProfilePayload {
   firstName?: string;
   lastName?: string;
   username?: string;
+  email?: string;
   avatarUrl?: string;
 }
 

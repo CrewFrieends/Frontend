@@ -13,6 +13,7 @@ export default function ProfilePage() {
   const [firstName, setFirstName] = useState(profile?.firstName || '');
   const [lastName, setLastName] = useState(profile?.lastName || '');
   const [username, setUsername] = useState(profile?.username || '');
+  const [email, setEmail] = useState(profile?.email || '');
   const [avatarUrl, setAvatarUrl] = useState(profile?.avatarUrl || '');
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -26,6 +27,7 @@ export default function ProfilePage() {
     setFirstName(profile.firstName);
     setLastName(profile.lastName);
     setUsername(profile.username);
+    setEmail(profile.email);
     setAvatarUrl(profile.avatarUrl);
   }, [profile]);
 
@@ -34,6 +36,7 @@ export default function ProfilePage() {
     (firstName.trim() !== profile!.firstName ||
       lastName.trim() !== profile!.lastName ||
       username.trim().toLowerCase() !== profile!.username ||
+      email.trim().toLowerCase() !== profile!.email.toLowerCase() ||
       avatarUrl !== profile!.avatarUrl);
 
   const handleAvatarChange = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -55,6 +58,7 @@ export default function ProfilePage() {
     setFirstName(profile.firstName);
     setLastName(profile.lastName);
     setUsername(profile.username);
+    setEmail(profile.email);
     setAvatarUrl(profile.avatarUrl);
     setError('');
     setSavedMsg('Cambios descartados. Se restauraron tus datos guardados.');
@@ -64,12 +68,19 @@ export default function ProfilePage() {
     e.preventDefault();
     setError('');
     setSavedMsg('');
+    const cleanEmail = email.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setError('Ingresa un correo electrónico con formato válido.');
+      return;
+    }
+
     setSaving(true);
     try {
       await updateProfile({
         firstName: firstName.trim(),
         lastName: lastName.trim(),
         username: username.trim().toLowerCase(),
+        ...(cleanEmail !== (profile?.email || '').toLowerCase() ? { email: cleanEmail } : {}),
         ...(avatarUrl && avatarUrl !== profile?.avatarUrl ? { avatarUrl } : {}),
       });
       setSavedMsg('Perfil actualizado correctamente en Firestore.');
@@ -211,6 +222,27 @@ export default function ProfilePage() {
                 onChange={(e) => setUsername(e.target.value.toLowerCase().replace(/\s+/g, ''))}
                 className="w-full mt-1.5 h-[39px] rounded-[4px] bg-[#1e1f22] px-3 text-[13px] text-white border border-transparent focus:border-[#5865f2] focus:outline-none"
               />
+            </div>
+
+            <div>
+              <label
+                htmlFor="pf-email"
+                className="block text-[10.5px] font-bold uppercase tracking-[0.06em] text-[#c2c7d4]"
+              >
+                CORREO ELECTRÓNICO
+              </label>
+              <input
+                id="pf-email"
+                type="email"
+                autoComplete="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                aria-describedby="pf-email-hint"
+                className="w-full mt-1.5 h-[39px] rounded-[4px] bg-[#1e1f22] px-3 text-[13px] text-white border border-transparent focus:border-[#5865f2] focus:outline-none"
+              />
+              <p id="pf-email-hint" className="mt-1 text-[10.5px] text-[#9ca3b5]">
+                Validamos en el servidor que el correo no pertenezca a otra cuenta registrada.
+              </p>
             </div>
 
             {error && (
