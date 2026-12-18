@@ -109,6 +109,7 @@ export default function DashboardPage() {
   const [realtimeConnected, setRealtimeConnected] = useState(false);
   const [activeSocket, setActiveSocket] = useState<Socket | null>(null);
   const [iceServers, setIceServers] = useState<RTCIceServer[]>([]);
+  const [iceServersReady, setIceServersReady] = useState(false);
   const [remoteParticipants, setRemoteParticipants] = useState<LiveParticipant[]>([]);
   const [roomMessages, setRoomMessages] = useState<ChatMessage[]>([]);
   const [historyLimit, setHistoryLimit] = useState(50);
@@ -352,6 +353,7 @@ export default function DashboardPage() {
     if (!activeRoomId || !profile || !inCall || activeRoom?.meetingStatus === 'ended') {
       setRealtimeConnected(false);
       setActiveSocket(null);
+      setIceServersReady(false);
       setRemoteParticipants([]);
       return;
     }
@@ -392,6 +394,7 @@ export default function DashboardPage() {
               if (Array.isArray(ack.iceServers)) {
                 setIceServers(ack.iceServers);
               }
+              setIceServersReady(true);
               if (Array.isArray(ack.participants)) {
                 const safePeers = ack.participants
                   .map((p) => normalizeLiveParticipant(p))
@@ -404,6 +407,7 @@ export default function DashboardPage() {
 
         socket.on('connect_error', (err: Error) => {
           setRealtimeConnected(false);
+          setIceServersReady(false);
           if (err?.message?.includes('UNAUTHORIZED')) {
             showToast('No se pudo validar tu sesión en el servidor de tiempo real.', 'error');
           }
@@ -411,6 +415,7 @@ export default function DashboardPage() {
 
         socket.on('disconnect', () => {
           setRealtimeConnected(false);
+          setIceServersReady(false);
         });
 
         socket.on('room:user-joined', (payload: { participant: LiveParticipant }) => {
@@ -525,17 +530,19 @@ export default function DashboardPage() {
       socketRef.current = null;
       setActiveSocket(null);
       setRealtimeConnected(false);
+      setIceServersReady(false);
       setRemoteParticipants([]);
     };
   }, [activeRoomId, activeRoom?.meetingStatus, inCall, profile, getIdToken, showToast, exitCurrentChannel]);
 
-  // Real-time WebRTC P2P video/audio hook (Perfect Negotiation + ICE queueing)
-  const { remoteStreams, peerStates } = useWebRTC({
+  // Real-time WebRTC P2P video/audio hook (Zero-glare negotiation + ICE queueing + auto ICE restart)
+  const { remoteStreams, peerStates, peerDiagnostics, reconnectPeer } = useWebRTC({
     socket: activeSocket,
     roomId: activeRoomId,
     inCall: isCallActive,
     localStream: localMediaStream,
     iceServers,
+    iceServersReady,
     remoteParticipants,
   });
 
@@ -1122,6 +1129,8 @@ export default function DashboardPage() {
               localVideoStream={localVideoStream}
               remoteStreams={remoteStreams}
               peerStates={peerStates}
+              peerDiagnostics={peerDiagnostics}
+              onRetryPeer={reconnectPeer}
               micStatus={micStatus}
               micError={micError}
               micLevel={micLevel}

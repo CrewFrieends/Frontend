@@ -39,6 +39,8 @@ interface VideoCallStageProps {
   localVideoStream: MediaStream | null;
   remoteStreams: Record<string, MediaStream>;
   peerStates: Record<string, PeerAudioState>;
+  peerDiagnostics?: Record<string, string>;
+  onRetryPeer?: (socketId: string) => void;
   micStatus: MicStatus;
   micError: string | null;
   micLevel: number;
@@ -100,6 +102,8 @@ export default function VideoCallStage({
   localVideoStream,
   remoteStreams,
   peerStates,
+  peerDiagnostics = {},
+  onRetryPeer,
   micStatus,
   micError,
   micLevel,
@@ -325,21 +329,34 @@ export default function VideoCallStage({
             </span>
           )}
           {!person.isSelf && peerConnState && (
-            <span
-              className={`px-2 py-0.5 rounded text-[10px] font-semibold backdrop-blur-sm border ${
-                peerConnState === 'connected'
-                  ? 'bg-[#22c55e]/20 border-[#4ade80]/40 text-[#86efac]'
+            peerConnState === 'failed' && onRetryPeer ? (
+              <button
+                type="button"
+                onClick={() => onRetryPeer(person.socketId)}
+                title={peerDiagnostics[person.socketId] || 'Reintentar conexión de audio y video P2P'}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-semibold backdrop-blur-sm border bg-[#ef4444]/30 hover:bg-[#ef4444]/45 border-[#ef4444]/60 text-[#ffb3b8] transition cursor-pointer"
+              >
+                <RotateCcw className="w-2.5 h-2.5" aria-hidden="true" />
+                <span>Sin enlace P2P · Reintentar</span>
+              </button>
+            ) : (
+              <span
+                title={peerDiagnostics[person.socketId]}
+                className={`px-2 py-0.5 rounded text-[10px] font-semibold backdrop-blur-sm border ${
+                  peerConnState === 'connected'
+                    ? 'bg-[#22c55e]/20 border-[#4ade80]/40 text-[#86efac]'
+                    : peerConnState === 'failed'
+                      ? 'bg-[#ef4444]/25 border-[#ef4444]/50 text-[#ffb3b8]'
+                      : 'bg-amber-500/20 border-amber-400/40 text-amber-200'
+                }`}
+              >
+                {peerConnState === 'connected'
+                  ? 'Audio P2P OK'
                   : peerConnState === 'failed'
-                    ? 'bg-[#ef4444]/25 border-[#ef4444]/50 text-[#ffb3b8]'
-                    : 'bg-amber-500/20 border-amber-400/40 text-amber-200'
-              }`}
-            >
-              {peerConnState === 'connected'
-                ? 'Audio P2P OK'
-                : peerConnState === 'failed'
-                  ? 'Sin enlace P2P'
-                  : 'Conectando audio...'}
-            </span>
+                    ? 'Sin enlace P2P'
+                    : 'Conectando audio...'}
+              </span>
+            )
           )}
           {isPinned && (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#5865f2]/85 text-[10px] font-semibold text-white">
@@ -515,6 +532,32 @@ export default function VideoCallStage({
           >
             Reintentar micrófono
           </button>
+        </div>
+      )}
+
+      {/* Clear inline P2P diagnostic if WebRTC failed after automatic ICE restarts */}
+      {Object.keys(peerDiagnostics).length > 0 && (
+        <div
+          role="status"
+          className="rounded-[9px] bg-[#2a1d14]/95 border border-amber-400/45 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-[12px] text-amber-100 shrink-0"
+        >
+          <span>
+            <strong className="text-amber-300">Diagnóstico P2P:</strong>{' '}
+            {Object.values(peerDiagnostics)[0]}
+          </span>
+          {onRetryPeer && (
+            <button
+              type="button"
+              onClick={() => {
+                for (const sid of Object.keys(peerDiagnostics)) {
+                  onRetryPeer(sid);
+                }
+              }}
+              className="px-3 py-1 rounded-[5px] bg-[#5865f2] hover:bg-[#4c58db] text-[11.5px] font-semibold text-white cursor-pointer"
+            >
+              Reintentar enlace P2P
+            </button>
+          )}
         </div>
       )}
 

@@ -96,7 +96,7 @@ describe('Resiliencia multiusuario WebRTC y prevención de pantalla en blanco', 
       { urls: 'stun:free.expressturn.com:3478' },
       {
         urls: [
-          'turn:relay1.expressturn.com:3478',
+          'turn:relay1.expressturn.com:3478?transport=udp',
           'turn:relay1.expressturn.com:3478?transport=tcp',
         ],
         username: 'user1',
@@ -200,6 +200,72 @@ describe('Resiliencia multiusuario WebRTC y prevención de pantalla en blanco', 
     expect(screen.getByText(/Integrantes \(2\)/i)).toBeTruthy();
     expect(screen.getByText(/@maria_univalle/i)).toBeTruthy();
     expect(screen.getByText(/Conectando audio/i)).toBeTruthy();
+  });
+
+  it('muestra botón Reintentar y diagnóstico claro si el enlace P2P falla', () => {
+    const onRetryPeer = vi.fn();
+    const participants: LiveParticipant[] = [
+      {
+        socketId: 'sock-self',
+        uid: 'uid-host',
+        username: 'carlos',
+        fullName: 'Carlos Castro',
+        avatarUrl: '',
+        micEnabled: true,
+        camEnabled: false,
+        isSelf: true,
+        isHost: true,
+      },
+      {
+        socketId: 'sock-guest',
+        uid: 'uid-guest',
+        username: 'maria_univalle',
+        fullName: 'María López',
+        avatarUrl: '',
+        micEnabled: true,
+        camEnabled: false,
+        isSelf: false,
+        isHost: false,
+      },
+    ];
+
+    render(
+      <VideoCallStage
+        activeRoom={sampleRoom}
+        activeSubchannel="general"
+        inCall
+        isHost
+        participants={participants}
+        pinnedUid={null}
+        localPrefs={{}}
+        localVideoStream={null}
+        remoteStreams={{}}
+        peerStates={{ 'sock-guest': 'failed' }}
+        peerDiagnostics={{ 'sock-guest': 'TURN rechazó las credenciales (401).' }}
+        onRetryPeer={onRetryPeer}
+        micStatus="ready"
+        micError={null}
+        micLevel={20}
+        isSpeaking={false}
+        loopbackTest={false}
+        remainingLabel={null}
+        isEndingSoon={false}
+        onTogglePin={vi.fn()}
+        onToggleLoopbackTest={vi.fn()}
+        onRetryMic={vi.fn()}
+        onLeaveMeeting={vi.fn()}
+        onRejoinMeeting={vi.fn()}
+        onRequestEndMeeting={vi.fn()}
+        onReopenMeeting={vi.fn()}
+        onOpenManageRoom={vi.fn()}
+        onOpenCreateChannel={vi.fn()}
+        copiedInvite={false}
+        onCopyInvite={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText(/Sin enlace P2P · Reintentar/i)).toBeTruthy();
+    expect(screen.getByText(/TURN rechazó las credenciales \(401\)/i)).toBeTruthy();
   });
 
   it('ErrorBoundary muestra vista de recuperación en lugar de pantalla en blanco', () => {
