@@ -1,4 +1,5 @@
-import { useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
+import { createPortal } from 'react-dom';
 import {
   CalendarClock,
   Check,
@@ -17,6 +18,7 @@ import {
   Video,
   X,
 } from 'lucide-react';
+import { useFocusTrap } from '../../hooks/useFocusTrap';
 import type { LiveParticipant, StudyRoom } from '../../types/auth';
 import type { ManageTab } from './RoomManageModal';
 
@@ -61,6 +63,9 @@ export default function ChannelSidebar({
   const [creatingBranch, setCreatingBranch] = useState(false);
   const [joinCode, setJoinCode] = useState('');
   const [copiedCode, setCopiedCode] = useState(false);
+  const mobileDrawerRef = useRef<HTMLDivElement | null>(null);
+
+  useFocusTrap(mobileDrawerRef, mobileOpen, onCloseMobile);
 
   const isHost = Boolean(activeRoom && activeRoom.hostUid === currentUid);
   const activeSubchannels = activeRoom?.subchannels?.length
@@ -118,12 +123,12 @@ export default function ChannelSidebar({
   const sidebarContent = (
     <aside
       aria-label="Canal actual y subcanales"
-      className="w-[264px] h-full flex flex-col bg-[#151822]/96 border-r border-white/[0.08] shrink-0"
+      className="w-[min(86vw,304px)] lg:w-[264px] h-full flex flex-col bg-[#151822] border-r border-white/[0.1] shrink-0 overflow-hidden"
     >
       {/* Active Channel Header */}
-      <div className="px-4 py-3.5 border-b border-white/[0.08] bg-[#1a1f2c]/90">
+      <div className="px-4 py-3.5 border-b border-white/[0.08] bg-[#1a1f2c] shrink-0">
         <div className="flex items-start justify-between gap-2">
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1">
             <p className="text-[10px] font-bold uppercase tracking-[0.14em] text-[#8f9ef0]">
               CANAL ACTUAL
             </p>
@@ -137,19 +142,25 @@ export default function ChannelSidebar({
               <>
                 <button
                   type="button"
-                  onClick={() => onOpenManageRoom('general')}
+                  onClick={() => {
+                    onOpenManageRoom('general');
+                    onCloseMobile();
+                  }}
                   title="Editar nombre y detalles del canal"
                   aria-label={`Editar canal ${activeRoom.name}`}
-                  className="min-w-[26px] min-h-[26px] p-1.5 inline-flex items-center justify-center rounded-md text-slate-300 hover:text-white hover:bg-white/[0.08] transition cursor-pointer"
+                  className="min-w-[28px] min-h-[28px] p-1.5 inline-flex items-center justify-center rounded-md text-slate-300 hover:text-white hover:bg-white/[0.08] transition cursor-pointer"
                 >
                   <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
                 </button>
                 <button
                   type="button"
-                  onClick={() => onRequestDeleteRoom(activeRoom)}
+                  onClick={() => {
+                    onRequestDeleteRoom(activeRoom);
+                    onCloseMobile();
+                  }}
                   title="Mover canal a papelera (30 días)"
                   aria-label={`Eliminar canal ${activeRoom.name}`}
-                  className="min-w-[26px] min-h-[26px] p-1.5 inline-flex items-center justify-center rounded-md text-slate-300 hover:text-[#ff7b82] hover:bg-[#ef4444]/15 transition cursor-pointer"
+                  className="min-w-[28px] min-h-[28px] p-1.5 inline-flex items-center justify-center rounded-md text-slate-300 hover:text-[#ff7b82] hover:bg-[#ef4444]/15 transition cursor-pointer"
                 >
                   <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                 </button>
@@ -159,7 +170,7 @@ export default function ChannelSidebar({
               type="button"
               onClick={onCloseMobile}
               aria-label="Cerrar panel de canales"
-              className="lg:hidden p-1.5 rounded-md text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
+              className="lg:hidden min-w-[32px] min-h-[32px] p-1.5 inline-flex items-center justify-center rounded-md bg-white/[0.07] text-slate-200 hover:text-white hover:bg-white/[0.14] cursor-pointer"
             >
               <X className="w-4 h-4" aria-hidden="true" />
             </button>
@@ -168,12 +179,12 @@ export default function ChannelSidebar({
 
         {activeRoom ? (
           <>
-            <div className="mt-2.5 flex items-center justify-between gap-2 rounded-[6px] bg-[#11141d] border border-white/[0.07] px-2.5 py-1.5">
-              <div className="min-w-0">
-                <span className="block text-[9.5px] uppercase tracking-[0.1em] text-slate-400">
+            <div className="mt-3 flex items-center justify-between gap-2 rounded-[8px] bg-[#0f131d] border border-[#5865f2]/35 px-3 py-2">
+              <div className="min-w-0 flex-1">
+                <span className="block text-[9.5px] font-semibold uppercase tracking-[0.11em] text-slate-400">
                   Código de sala
                 </span>
-                <span className="text-[11.5px] font-mono font-semibold text-[#9bbcff] truncate block">
+                <span className="mt-0.5 text-[13px] font-mono font-bold text-[#9bbcff] break-all select-all block">
                   {activeRoom.id}
                 </span>
               </div>
@@ -181,12 +192,18 @@ export default function ChannelSidebar({
                 type="button"
                 onClick={handleCopyCode}
                 aria-label={copiedCode ? 'Código de sala copiado' : 'Copiar código de sala'}
-                className="min-w-[28px] min-h-[28px] p-1.5 rounded bg-white/[0.06] hover:bg-[#5865f2] text-slate-200 hover:text-white transition cursor-pointer shrink-0 flex items-center justify-center"
+                className="min-w-[34px] min-h-[34px] px-2.5 py-1.5 rounded-[6px] bg-[#5865f2]/20 hover:bg-[#5865f2] border border-[#5865f2]/40 text-[11px] font-semibold text-white transition cursor-pointer shrink-0 inline-flex items-center gap-1"
               >
                 {copiedCode ? (
-                  <Check className="w-3.5 h-3.5 text-[#4ade80]" aria-hidden="true" />
+                  <>
+                    <Check className="w-3.5 h-3.5 text-[#4ade80]" aria-hidden="true" />
+                    <span className="lg:hidden">OK</span>
+                  </>
                 ) : (
-                  <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                  <>
+                    <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span className="lg:hidden">Copiar</span>
+                  </>
                 )}
               </button>
               <span role="status" className="sr-only">
@@ -198,7 +215,10 @@ export default function ChannelSidebar({
             <div className="mt-2.5 grid grid-cols-3 gap-1.5">
               <button
                 type="button"
-                onClick={() => onOpenManageRoom('whitelist')}
+                onClick={() => {
+                  onOpenManageRoom('whitelist');
+                  onCloseMobile();
+                }}
                 title="Lista blanca de invitados"
                 className={`py-1.5 px-1.5 rounded-[6px] border text-[10.5px] font-semibold flex flex-col items-center gap-1 transition cursor-pointer ${
                   activeRoom.whitelistEnabled
@@ -212,7 +232,10 @@ export default function ChannelSidebar({
 
               <button
                 type="button"
-                onClick={() => onOpenManageRoom('schedule')}
+                onClick={() => {
+                  onOpenManageRoom('schedule');
+                  onCloseMobile();
+                }}
                 title="Horario y duración"
                 className={`py-1.5 px-1.5 rounded-[6px] border text-[10.5px] font-semibold flex flex-col items-center gap-1 transition cursor-pointer ${
                   activeRoom.scheduleMode === 'scheduled'
@@ -226,7 +249,10 @@ export default function ChannelSidebar({
 
               <button
                 type="button"
-                onClick={() => onOpenManageRoom('trash')}
+                onClick={() => {
+                  onOpenManageRoom('trash');
+                  onCloseMobile();
+                }}
                 title="Papelera y restauración (30 días)"
                 className="relative py-1.5 px-1.5 rounded-[6px] border bg-[#121622] border-white/[0.08] text-slate-300 hover:text-white hover:border-white/20 text-[10.5px] font-semibold flex flex-col items-center gap-1 transition cursor-pointer"
               >
@@ -244,7 +270,10 @@ export default function ChannelSidebar({
           <div className="mt-2.5 space-y-2">
             <button
               type="button"
-              onClick={onOpenCreateChannel}
+              onClick={() => {
+                onOpenCreateChannel();
+                onCloseMobile();
+              }}
               className="w-full py-2 rounded-[6px] bg-[#5865f2] hover:bg-[#4c58db] text-[12px] font-semibold text-white transition cursor-pointer"
             >
               + Crear canal de voz
@@ -252,7 +281,10 @@ export default function ChannelSidebar({
             {trashCount > 0 && (
               <button
                 type="button"
-                onClick={() => onOpenManageRoom('trash')}
+                onClick={() => {
+                  onOpenManageRoom('trash');
+                  onCloseMobile();
+                }}
                 className="w-full py-1.5 rounded-[6px] bg-white/[0.06] hover:bg-white/[0.12] text-[11.5px] font-semibold text-slate-200 inline-flex items-center justify-center gap-1.5 cursor-pointer"
               >
                 <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
@@ -468,7 +500,7 @@ export default function ChannelSidebar({
       {/* Quick Join Room by Code */}
       <form
         onSubmit={handleJoinSubmit}
-        className="p-3 border-t border-white/[0.08] bg-[#12151e]/95"
+        className="p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] border-t border-white/[0.08] bg-[#12151e] shrink-0"
       >
         <label
           htmlFor="sidebar-join-code"
@@ -488,12 +520,12 @@ export default function ChannelSidebar({
               value={joinCode}
               onChange={(e) => setJoinCode(e.target.value)}
               placeholder="crew-xxxx"
-              className="w-full h-[34px] rounded-[5px] bg-[#1e1f22] pl-8 pr-2 text-[12px] text-white placeholder-[#9ca3b5] border border-white/[0.07] focus:border-[#5865f2] focus:outline-none"
+              className="w-full h-[36px] rounded-[5px] bg-[#1e1f22] pl-8 pr-2 text-[12.5px] text-white placeholder-[#9ca3b5] border border-white/[0.08] focus:border-[#5865f2] focus:outline-none"
             />
           </div>
           <button
             type="submit"
-            className="h-[34px] px-2.5 rounded-[5px] bg-[#2e354a] hover:bg-[#5865f2] text-[11.5px] font-semibold text-white transition cursor-pointer"
+            className="h-[36px] px-3 rounded-[5px] bg-[#5865f2] hover:bg-[#4c58db] text-[12px] font-semibold text-white transition cursor-pointer shrink-0"
           >
             Entrar
           </button>
@@ -502,19 +534,36 @@ export default function ChannelSidebar({
     </aside>
   );
 
+  // Portal mobile drawer directly into document.body so it sits cleanly ABOVE TopBar (z-40) & Bubbles (z-30)!
+  const mobileDrawer =
+    mobileOpen && typeof document !== 'undefined'
+      ? createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Menú de canales y código de sala"
+            className="fixed inset-0 z-[80] lg:hidden flex h-[100dvh] w-full"
+          >
+            <div
+              className="fixed inset-0 bg-black/70 backdrop-blur-xs"
+              onClick={onCloseMobile}
+              aria-hidden="true"
+            />
+            <div
+              ref={mobileDrawerRef}
+              className="relative z-10 h-[100dvh] max-w-[88vw] shadow-[0_0_48px_rgba(0,0,0,0.85)] animate-form-fade"
+            >
+              {sidebarContent}
+            </div>
+          </div>,
+          document.body
+        )
+      : null;
+
   return (
     <>
       <div className="hidden lg:block h-full">{sidebarContent}</div>
-      {mobileOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden flex">
-          <div
-            className="fixed inset-0 bg-black/65 backdrop-blur-xs"
-            onClick={onCloseMobile}
-            aria-hidden="true"
-          />
-          <div className="relative z-10 h-full">{sidebarContent}</div>
-        </div>
-      )}
+      {mobileDrawer}
     </>
   );
 }

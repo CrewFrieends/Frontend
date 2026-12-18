@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import ErrorBoundary from '../components/ErrorBoundary';
 import VideoCallStage from '../components/workspace/VideoCallStage';
@@ -199,7 +199,95 @@ describe('Resiliencia multiusuario WebRTC y prevención de pantalla en blanco', 
 
     expect(screen.getByText(/Integrantes \(2\)/i)).toBeTruthy();
     expect(screen.getByText(/@maria_univalle/i)).toBeTruthy();
-    expect(screen.getByText(/Conectando audio/i)).toBeTruthy();
+    expect(screen.getByText(/Conectando/i)).toBeTruthy();
+  });
+
+  it('permite pasar un integrante a principal al tocarlo o verlo al lado del anfitrión y cambiar a cuadrícula', () => {
+    const onTogglePin = vi.fn();
+    const participants: LiveParticipant[] = [
+      {
+        socketId: 'sock-host',
+        uid: 'uid-host',
+        username: 'carlos',
+        fullName: 'Carlos Castro',
+        avatarUrl: '',
+        micEnabled: true,
+        camEnabled: false,
+        isSelf: true,
+        isHost: true,
+      },
+      {
+        socketId: 'sock-guest',
+        uid: 'uid-guest',
+        username: 'maria_univalle',
+        fullName: 'María López',
+        avatarUrl: '',
+        micEnabled: true,
+        camEnabled: false,
+        isSelf: false,
+        isHost: false,
+      },
+      {
+        socketId: 'sock-guest-2',
+        uid: 'uid-guest-2',
+        username: 'juan_perez',
+        fullName: 'Juan Pérez',
+        avatarUrl: '',
+        micEnabled: true,
+        camEnabled: false,
+        isSelf: false,
+        isHost: false,
+      },
+    ];
+
+    render(
+      <VideoCallStage
+        activeRoom={sampleRoom}
+        activeSubchannel="general"
+        inCall
+        isHost
+        participants={participants}
+        pinnedUid={null}
+        localPrefs={{}}
+        localVideoStream={null}
+        remoteStreams={{}}
+        peerStates={{ 'sock-guest': 'connected', 'sock-guest-2': 'connected' }}
+        micStatus="ready"
+        micError={null}
+        micLevel={20}
+        isSpeaking={false}
+        loopbackTest={false}
+        remainingLabel={null}
+        isEndingSoon={false}
+        onTogglePin={onTogglePin}
+        onToggleLoopbackTest={vi.fn()}
+        onRetryMic={vi.fn()}
+        onLeaveMeeting={vi.fn()}
+        onRejoinMeeting={vi.fn()}
+        onRequestEndMeeting={vi.fn()}
+        onReopenMeeting={vi.fn()}
+        onOpenManageRoom={vi.fn()}
+        onOpenCreateChannel={vi.fn()}
+        copiedInvite={false}
+        onCopyInvite={vi.fn()}
+      />
+    );
+
+    // Clicking María's card promotes her to Principal
+    fireEvent.click(screen.getByRole('button', { name: /Ver a María López en pantalla principal/i }));
+    expect(onTogglePin).toHaveBeenCalledWith('uid-guest');
+
+    // Clicking "Ver al lado" places Juan side-by-side next to the Host!
+    fireEvent.click(
+      screen.getByRole('button', { name: /Ver a Juan Pérez al lado de Carlos Castro/i })
+    );
+    expect(screen.getByText('PARALELO')).toBeTruthy();
+
+    // Switching to Grid mode shows all 3 participants in a uniform grid
+    fireEvent.click(screen.getByRole('button', { name: /Cuadrícula/i }));
+    expect(screen.getByText(/@carlos/i)).toBeTruthy();
+    expect(screen.getByText(/@maria_univalle/i)).toBeTruthy();
+    expect(screen.getByText(/@juan_perez/i)).toBeTruthy();
   });
 
   it('muestra botón Reintentar y diagnóstico claro si el enlace P2P falla', () => {
@@ -264,7 +352,10 @@ describe('Resiliencia multiusuario WebRTC y prevención de pantalla en blanco', 
       />
     );
 
-    expect(screen.getByText(/Sin enlace P2P · Reintentar/i)).toBeTruthy();
+    const retryBtn = screen.getByRole('button', { name: /Reintentar enlace P2P/i });
+    expect(retryBtn).toBeTruthy();
+    fireEvent.click(retryBtn);
+    expect(onRetryPeer).toHaveBeenCalledWith('sock-guest');
     expect(screen.getByText(/TURN rechazó las credenciales \(401\)/i)).toBeTruthy();
   });
 

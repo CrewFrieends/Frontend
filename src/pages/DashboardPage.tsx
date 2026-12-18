@@ -64,6 +64,7 @@ const DEFAULT_MEDIA_SETTINGS: MediaSettingsState = {
 
 type PendingConfirmation =
   | { type: 'logout' }
+  | { type: 'leave-meeting'; room: StudyRoom }
   | { type: 'delete-room'; room: StudyRoom }
   | { type: 'delete-subchannel'; roomId: string; subchannelId: string }
   | { type: 'end-meeting'; room: StudyRoom }
@@ -156,6 +157,7 @@ export default function DashboardPage() {
   const initialRoomsLoadedRef = useRef(false);
   const lastRoomRefreshRef = useRef(0);
   const roomsRef = useRef<StudyRoom[]>(rooms);
+  const remoteParticipantsRef = useRef<LiveParticipant[]>(remoteParticipants);
   const activeRoomIdRef = useRef<string | null>(activeRoomId);
   const routeRoomIdRef = useRef<string | undefined>(routeRoomId);
   const profileUid = profile?.uid || null;
@@ -172,6 +174,9 @@ export default function DashboardPage() {
   useEffect(() => {
     roomsRef.current = rooms;
   }, [rooms]);
+  useEffect(() => {
+    remoteParticipantsRef.current = remoteParticipants;
+  }, [remoteParticipants]);
   useEffect(() => {
     activeRoomIdRef.current = activeRoomId;
   }, [activeRoomId]);
@@ -578,9 +583,21 @@ export default function DashboardPage() {
         });
 
         socket.on('room:user-left', (payload: { uid: string; socketId: string; username?: string }) => {
+          if (!payload || payload.uid === profileUid) return;
+          const existingPeer = remoteParticipantsRef.current.find(
+            (p) => p.socketId === payload.socketId || p.uid === payload.uid
+          );
+          const leftUsername = payload.username?.trim() || existingPeer?.username || '';
           setRemoteParticipants((prev) =>
             prev.filter((p) => p.socketId !== payload.socketId && p.uid !== payload.uid)
           );
+          if (existingPeer || leftUsername) {
+            showToast(
+              leftUsername
+                ? `@${leftUsername} salió de la reunión.`
+                : 'Un integrante salió de la reunión.'
+            );
+          }
         });
 
         socket.on(
@@ -944,6 +961,11 @@ export default function DashboardPage() {
         return;
       }
 
+      if (pendingConfirm.type === 'leave-meeting') {
+        exitCurrentChannel('Saliste del canal y de la reunión. Tu sesión sigue activa en CREW.');
+        return;
+      }
+
       if (pendingConfirm.type === 'delete-room') {
         const token = await getIdToken();
         const { room: deleted } = await softDeleteRoom(token, pendingConfirm.room.id);
@@ -1074,13 +1096,13 @@ export default function DashboardPage() {
         });
       } else if (key === 'l' && inCall && activeRoom) {
         e.preventDefault();
-        exitCurrentChannel('Saliste del canal y de la reunión. Tu sesión sigue activa en CREW.');
+        setPendingConfirm({ type: 'leave-meeting', room: activeRoom });
       }
     };
 
     window.addEventListener('keydown', handleGlobalShortcuts);
     return () => window.removeEventListener('keydown', handleGlobalShortcuts);
-  }, [handleToggleMic, handleToggleCam, handleToggleSound, inCall, activeRoom, exitCurrentChannel]);
+  }, [handleToggleMic, handleToggleCam, handleToggleSound, inCall, activeRoom]);
 
   const handleUpdateSettings = (patch: Partial<MediaSettingsState>) => {
     setMediaSettings((prev) => {
@@ -1177,6 +1199,16 @@ export default function DashboardPage() {
           confirmLabel: 'Sí, cerrar sesión',
           variant: 'logout' as const,
         };
+      case 'leave-meeting':
+        return {
+          title: `¿Deseas salir de "${pendingConfirm.room.name}"?`,
+          description:
+            'Se desconectarán tu micrófono, cámara y audio de esta sala, pero tu sesión en CREW seguirá activa.',
+          secondaryNote:
+            'Podrás volver a entrar desde tus burbujas de voz o con el enlace de la sala cuando quieras.',
+          confirmLabel: 'Sí, salir de la sala',
+          variant: 'warning' as const,
+        };
       case 'delete-room':
         return {
           title: `¿Eliminar el canal "${pendingConfirm.room.name}"?`,
@@ -1209,7 +1241,7 @@ export default function DashboardPage() {
   }, [pendingConfirm]);
 
   return (
-    <div className="relative h-screen w-full overflow-hidden bg-[#050b17] text-white flex flex-col">
+    <div className="relative h-[100dvh] w-full overflow-hidden bg-[#050b17] text-white flex flex-col">
       <a href="#main-workspace" className="skip-link">
         Saltar al contenido principal
       </a>
@@ -1321,9 +1353,13 @@ export default function DashboardPage() {
                 });
               }}
               onRetryMic={requestMicrophoneAgain}
-              onLeaveMeeting={() =>
-                exitCurrentChannel('Saliste del canal y de la reunión. Tu sesión sigue activa en CREW.')
-              }
+              onLeaveMeeting={() => {
+                if (activeRoom) {
+                  setPendingConfirm({ type: 'leave-meeting', room: activeRoom });
+                } else {
+                  exitCurrentChannel('Saliste del canal y de la reunión. Tu sesión sigue activa en CREW.');
+                }
+              }}
               onRejoinMeeting={() => {
                 setInCall(true);
                 showToast('Reconectando a la reunión...');

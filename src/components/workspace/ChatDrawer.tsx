@@ -140,7 +140,7 @@ export default function ChatDrawer({
   return (
     <aside
       aria-label="Panel de chat"
-      className="relative w-full sm:w-[330px] h-full flex flex-col bg-[#171b26]/98 border-l border-white/[0.08] shrink-0 animate-form-fade"
+      className="fixed inset-0 z-[70] sm:relative sm:inset-auto sm:z-auto w-full sm:w-[330px] h-[100dvh] sm:h-full flex flex-col bg-[#171b26] sm:bg-[#171b26]/98 border-l border-white/[0.08] shrink-0 animate-form-fade"
     >
       {/* Header */}
       <div className="px-4 py-3 border-b border-white/[0.08] flex items-center justify-between gap-2">
