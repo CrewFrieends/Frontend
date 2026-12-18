@@ -10,9 +10,10 @@ interface VoiceChannelBubblesProps {
 }
 
 function getChannelInitials(name: string): string {
-  const words = name.trim().split(/\s+/).filter(Boolean);
+  const safe = (name || 'CR').trim();
+  const words = safe.split(/\s+/).filter(Boolean);
   if (words.length >= 2) return `${words[0][0]}${words[1][0]}`.toUpperCase();
-  return name.slice(0, 2).toUpperCase();
+  return safe.slice(0, 2).toUpperCase();
 }
 
 export default function VoiceChannelBubbles({
@@ -30,6 +31,7 @@ export default function VoiceChannelBubbles({
   const renderBubble = (room: StudyRoom) => {
     const isActive = room.id === activeRoomId;
     const isHost = room.hostUid === currentUid;
+    const memberCount = Array.isArray(room.participants) ? room.participants.length : 0;
 
     return (
       <button
@@ -37,7 +39,7 @@ export default function VoiceChannelBubbles({
         type="button"
         onClick={() => onSelectRoom(room)}
         aria-pressed={isActive}
-        title={`${room.name} (${room.participants.length} integrantes)`}
+        title={`${room.name} (${memberCount} integrantes)`}
         className={`group relative flex items-center gap-2.5 rounded-full pl-1.5 pr-3.5 py-1.5 border transition-all duration-150 shrink-0 cursor-pointer ${
           isActive
             ? 'bg-[#5865f2]/25 border-[#5865f2] text-white shadow-[0_0_20px_rgba(88,101,242,0.35)]'
@@ -71,8 +73,8 @@ export default function VoiceChannelBubbles({
             )}
           </span>
           <span className="block text-[10px] text-slate-400">
-            {room.participants.length}{' '}
-            {room.participants.length === 1 ? 'miembro' : 'miembros'}
+            {memberCount}{' '}
+            {memberCount === 1 ? 'miembro' : 'miembros'}
           </span>
         </span>
       </button>

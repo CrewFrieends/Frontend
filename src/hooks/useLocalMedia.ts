@@ -212,16 +212,24 @@ export function useLocalMedia({
       source.connect(analyser);
 
       const dataArray = new Uint8Array(analyser.frequencyBinCount);
-      const tick = () => {
-        analyser.getByteTimeDomainData(dataArray);
-        let sumSquares = 0;
-        for (let i = 0; i < dataArray.length; i++) {
-          const normalized = (dataArray[i] - 128) / 128;
-          sumSquares += normalized * normalized;
+      let lastUpdatedAt = 0;
+      let lastLevel = -1;
+      const tick = (now: number) => {
+        if (now - lastUpdatedAt >= 120) {
+          analyser.getByteTimeDomainData(dataArray);
+          let sumSquares = 0;
+          for (let i = 0; i < dataArray.length; i++) {
+            const normalized = (dataArray[i] - 128) / 128;
+            sumSquares += normalized * normalized;
+          }
+          const rms = Math.sqrt(sumSquares / dataArray.length);
+          const scaled = Math.min(100, Math.round(rms * 380));
+          if (Math.abs(scaled - lastLevel) >= 2 || (scaled === 0 && lastLevel !== 0)) {
+            lastLevel = scaled;
+            setMicLevel(scaled);
+          }
+          lastUpdatedAt = now;
         }
-        const rms = Math.sqrt(sumSquares / dataArray.length);
-        const scaled = Math.min(100, Math.round(rms * 380));
-        setMicLevel(scaled);
         rafId = requestAnimationFrame(tick);
       };
       rafId = requestAnimationFrame(tick);

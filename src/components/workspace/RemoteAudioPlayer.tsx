@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Volume2 } from 'lucide-react';
 import type { LiveParticipant, ParticipantLocalPrefs } from '../../types/auth';
 
@@ -85,6 +85,10 @@ export default function RemoteAudioPlayer({
 }: RemoteAudioPlayerProps) {
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
 
+  const handleAutoplayBlocked = useCallback(() => {
+    setAutoplayBlocked(true);
+  }, []);
+
   const remoteEntries = participants
     .filter((p) => !p.isSelf && Boolean(remoteStreams[p.socketId]))
     .map((p) => {
@@ -108,7 +112,7 @@ export default function RemoteAudioPlayer({
 
   return (
     <>
-      <div aria-hidden="true" className="hidden">
+      <div aria-hidden="true" className="fixed w-0 h-0 overflow-hidden opacity-0 pointer-events-none">
         {remoteEntries.map((entry) => (
           <PeerAudioElement
             key={entry.socketId}
@@ -116,7 +120,7 @@ export default function RemoteAudioPlayer({
             muted={entry.muted}
             volume={entry.volume}
             speakerId={selectedSpeakerId}
-            onAutoplayBlocked={() => setAutoplayBlocked(true)}
+            onAutoplayBlocked={handleAutoplayBlocked}
           />
         ))}
       </div>

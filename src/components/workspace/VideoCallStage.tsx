@@ -211,12 +211,15 @@ export default function VideoCallStage({
     });
 
   const renderParticipantTile = (person: LiveParticipant, isPrimary: boolean) => {
+    const safeUsername = person.username || 'usuario';
+    const safeFullName = person.fullName || safeUsername;
     const prefs = localPrefs[person.uid];
     const isPinned = pinnedUid === person.uid;
     const remoteStream = !person.isSelf ? remoteStreams[person.socketId] : null;
     const peerConnState = !person.isSelf ? peerStates[person.socketId] : undefined;
     const hasRemoteVideo = Boolean(
       remoteStream &&
+        typeof remoteStream.getVideoTracks === 'function' &&
         remoteStream.getVideoTracks().some((t) => t.readyState === 'live') &&
         person.camEnabled
     );
@@ -225,8 +228,8 @@ export default function VideoCallStage({
 
     return (
       <article
-        key={person.socketId}
-        aria-label={`Participante ${person.fullName}`}
+        key={person.socketId || person.uid}
+        aria-label={`Participante ${safeFullName}`}
         className={`relative rounded-[14px] overflow-hidden border transition-all ${
           isPrimary
             ? 'h-full min-h-[260px] bg-gradient-to-br from-[#0e1930] via-[#131d34] to-[#0b1325]'
@@ -268,7 +271,7 @@ export default function VideoCallStage({
                     speakingNow ? 'ring-4 ring-[#4ade80]' : 'ring-4 ring-[#5865f2]/35'
                   }`}
                 >
-                  {person.username.slice(0, 2).toUpperCase()}
+                  {safeUsername.slice(0, 2).toUpperCase()}
                 </div>
               )}
               {!person.camEnabled && (
@@ -451,7 +454,7 @@ export default function VideoCallStage({
               className="inline-flex items-center gap-1.5 rounded-full bg-[#2f6df6]/15 border border-[#5a9bff]/40 px-2.5 py-1 text-[11px] font-semibold text-[#9bbcff] hover:bg-[#2f6df6]/25 transition cursor-pointer"
             >
               <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Lista blanca ({activeRoom.whitelist.length})</span>
+              <span>Lista blanca ({Array.isArray(activeRoom.whitelist) ? activeRoom.whitelist.length : 0})</span>
             </button>
           )}
 

@@ -176,7 +176,7 @@ export default function WorkspaceBottomBar({
                     />
                   ) : (
                     <span className="w-6 h-6 rounded-full bg-[#5865f2] text-[10px] font-bold flex items-center justify-center text-white">
-                      {person.username.slice(0, 2).toUpperCase()}
+                      {(person.username || 'US').slice(0, 2).toUpperCase()}
                     </span>
                   )}
                   <span
@@ -230,7 +230,7 @@ export default function WorkspaceBottomBar({
                 />
               ) : (
                 <div className="w-9 h-9 rounded-full bg-[#5865f2] flex items-center justify-center font-bold text-[12px] text-white shrink-0">
-                  {selectedParticipant.username.slice(0, 2).toUpperCase()}
+                  {(selectedParticipant.username || 'US').slice(0, 2).toUpperCase()}
                 </div>
               )}
               <div className="min-w-0">

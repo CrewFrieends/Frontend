@@ -105,9 +105,14 @@ export default function ChannelSidebar({
 
   const handleJoinSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!joinCode.trim()) return;
-    await onJoinByCode(joinCode.trim());
-    setJoinCode('');
+    const clean = joinCode.trim();
+    if (!clean) return;
+    try {
+      await onJoinByCode(clean);
+      setJoinCode('');
+    } catch {
+      // Error is already announced via toast in DashboardPage
+    }
   };
 
   const sidebarContent = (
@@ -423,7 +428,7 @@ export default function ChannelSidebar({
                           />
                         ) : (
                           <span className="w-5 h-5 rounded-full bg-[#5865f2] text-[9px] font-bold flex items-center justify-center shrink-0">
-                            {p.username.slice(0, 2).toUpperCase()}
+                            {(p.username || 'US').slice(0, 2).toUpperCase()}
                           </span>
                         )}
                         <span className="truncate">

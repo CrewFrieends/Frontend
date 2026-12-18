@@ -68,6 +68,21 @@ type PendingConfirmation =
   | { type: 'end-meeting'; room: StudyRoom }
   | null;
 
+function normalizeLiveParticipant(raw: Partial<LiveParticipant>): LiveParticipant | null {
+  if (!raw || !raw.socketId || !raw.uid) return null;
+  const safeUsername = typeof raw.username === 'string' && raw.username.trim() ? raw.username.trim() : 'usuario';
+  return {
+    socketId: String(raw.socketId),
+    uid: String(raw.uid),
+    username: safeUsername,
+    fullName:
+      typeof raw.fullName === 'string' && raw.fullName.trim() ? raw.fullName.trim() : safeUsername,
+    avatarUrl: typeof raw.avatarUrl === 'string' ? raw.avatarUrl : '',
+    micEnabled: Boolean(raw.micEnabled),
+    camEnabled: Boolean(raw.camEnabled),
+  };
+}
+
 function formatCountdown(ms: number): string {
   const totalSec = Math.max(0, Math.ceil(ms / 1000));
   const hours = Math.floor(totalSec / 3600);
@@ -374,14 +389,24 @@ export default function DashboardPage() {
                 showToast(ack?.error || 'No fue posible conectarse a la sala.', 'error');
                 return;
               }
-              if (Array.isArray(ack.participants)) {
-                setRemoteParticipants(ack.participants.filter((p) => p.uid !== profile.uid));
-              }
               if (Array.isArray(ack.iceServers)) {
                 setIceServers(ack.iceServers);
               }
+              if (Array.isArray(ack.participants)) {
+                const safePeers = ack.participants
+                  .map((p) => normalizeLiveParticipant(p))
+                  .filter((p): p is LiveParticipant => Boolean(p && p.uid !== profile.uid));
+                setRemoteParticipants(safePeers);
+              }
             }
           );
+        });
+
+        socket.on('connect_error', (err: Error) => {
+          setRealtimeConnected(false);
+          if (err?.message?.includes('UNAUTHORIZED')) {
+            showToast('No se pudo validar tu sesión en el servidor de tiempo real.', 'error');
+          }
         });
 
         socket.on('disconnect', () => {
@@ -389,12 +414,15 @@ export default function DashboardPage() {
         });
 
         socket.on('room:user-joined', (payload: { participant: LiveParticipant }) => {
-          if (!payload?.participant || payload.participant.uid === profile.uid) return;
+          const normalized = normalizeLiveParticipant(payload?.participant);
+          if (!normalized || normalized.uid === profile.uid) return;
           setRemoteParticipants((prev) => {
-            const filtered = prev.filter((p) => p.uid !== payload.participant.uid);
-            return [...filtered, payload.participant];
+            const filtered = prev.filter(
+              (p) => p.uid !== normalized.uid && p.socketId !== normalized.socketId
+            );
+            return [...filtered, normalized];
           });
-          showToast(`@${payload.participant.username} se unió a la reunión.`);
+          showToast(`@${normalized.username} se unió a la reunión.`);
         });
 
         socket.on('room:user-left', (payload: { uid: string; socketId: string; username?: string }) => {
@@ -630,7 +658,11 @@ export default function DashboardPage() {
     try {
       const token = await getIdToken();
       const joined = await joinRoom(token, code);
-      setRooms((prev) => (prev.some((r) => r.id === joined.id) ? prev : [joined, ...prev]));
+      setRooms((prev) =>
+        prev.some((r) => r.id === joined.id)
+          ? prev.map((r) => (r.id === joined.id ? joined : r))
+          : [joined, ...prev]
+      );
       setActiveRoomId(joined.id);
       setActiveSubchannel(joined.subchannels?.find((s) => !s.deletedAt)?.name || 'general');
       setInCall(joined.meetingStatus !== 'ended');
@@ -951,7 +983,9 @@ export default function DashboardPage() {
 
   const trashTotalCount =
     trashRooms.length +
-    (activeRoom?.subchannels.filter((s) => Boolean(s.deletedAt)).length || 0);
+    (Array.isArray(activeRoom?.subchannels)
+      ? activeRoom.subchannels.filter((s) => Boolean(s.deletedAt)).length
+      : 0);
 
   // Build centered ConfirmDialog copy dynamically
   const confirmProps = useMemo(() => {
