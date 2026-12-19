@@ -65,6 +65,9 @@ const DEFAULT_MEDIA_SETTINGS: MediaSettingsState = {
 type PendingConfirmation =
   | { type: 'logout' }
   | { type: 'leave-meeting'; room: StudyRoom }
+  | { type: 'switch-room'; fromRoom: StudyRoom; toRoom: StudyRoom }
+  | { type: 'open-create-modal'; room: StudyRoom }
+  | { type: 'join-other-room'; room: StudyRoom; code: string }
   | { type: 'delete-room'; room: StudyRoom }
   | { type: 'delete-subchannel'; roomId: string; subchannelId: string }
   | { type: 'end-meeting'; room: StudyRoom }
@@ -816,14 +819,37 @@ export default function DashboardPage() {
     return [selfParticipant, ...peers];
   }, [profile, inCall, activeSocket?.id, mediaSettings.micEnabled, mediaSettings.camEnabled, activeRoom, remoteParticipants]);
 
+  const performSelectRoom = useCallback(
+    (room: StudyRoom) => {
+      setActiveRoomId(room.id);
+      const firstActiveSub = room.subchannels?.find((s) => !s.deletedAt)?.name || 'general';
+      setActiveSubchannel(firstActiveSub);
+      setInCall(room.meetingStatus !== 'ended');
+      setPinnedUid(null);
+      setDmTarget(null);
+      setChatOpen(false);
+      navigate(`/salas/${encodeURIComponent(room.id)}`);
+    },
+    [navigate]
+  );
+
+  // Guard bubble click: if already in an active call, require exit confirmation first
   const handleSelectRoom = (room: StudyRoom) => {
-    setActiveRoomId(room.id);
-    const firstActiveSub = room.subchannels?.find((s) => !s.deletedAt)?.name || 'general';
-    setActiveSubchannel(firstActiveSub);
-    setInCall(room.meetingStatus !== 'ended');
-    setPinnedUid(null);
-    setDmTarget(null);
-    navigate(`/salas/${encodeURIComponent(room.id)}`);
+    if (isCallActive && activeRoom && room.id === activeRoom.id) return;
+    if (isCallActive && activeRoom && room.id !== activeRoom.id) {
+      setPendingConfirm({ type: 'switch-room', fromRoom: activeRoom, toRoom: room });
+      return;
+    }
+    performSelectRoom(room);
+  };
+
+  // Guard '+' / Create-or-Join modal button: if inside an active call, require confirmation first
+  const handleRequestOpenCreateModal = () => {
+    if (isCallActive && activeRoom) {
+      setPendingConfirm({ type: 'open-create-modal', room: activeRoom });
+      return;
+    }
+    setCreateModalOpen(true);
   };
 
   const handleCreateChannel = async (payload: CreateRoomPayload) => {
@@ -855,6 +881,18 @@ export default function DashboardPage() {
       showToast(err instanceof Error ? err.message : 'No fue posible unirse a la sala.', 'error');
       throw err;
     }
+  };
+
+  // Guard sidebar quick-join form so typing another code while in an active call also asks confirmation
+  const handleSidebarJoinByCode = async (code: string) => {
+    const clean = code.trim();
+    if (!clean) return;
+    setMobileSidebarOpen(false);
+    if (isCallActive && activeRoom && clean !== activeRoom.id) {
+      setPendingConfirm({ type: 'join-other-room', room: activeRoom, code: clean });
+      return;
+    }
+    await handleJoinChannel(clean);
   };
 
   const handleUpdateRoom = async (roomId: string, patch: UpdateRoomPayload) => {
@@ -963,6 +1001,25 @@ export default function DashboardPage() {
 
       if (pendingConfirm.type === 'leave-meeting') {
         exitCurrentChannel('Saliste del canal y de la reunión. Tu sesión sigue activa en CREW.');
+        return;
+      }
+
+      if (pendingConfirm.type === 'switch-room') {
+        setLoopbackTest(false);
+        performSelectRoom(pendingConfirm.toRoom);
+        showToast(`Cambiaste al canal "${pendingConfirm.toRoom.name}".`);
+        return;
+      }
+
+      if (pendingConfirm.type === 'open-create-modal') {
+        exitCurrentChannel('Saliste de la reunión actual. Ahora puedes crear o unirte a otra sala.');
+        setCreateModalOpen(true);
+        return;
+      }
+
+      if (pendingConfirm.type === 'join-other-room') {
+        setLoopbackTest(false);
+        await handleJoinChannel(pendingConfirm.code);
         return;
       }
 
@@ -1209,6 +1266,32 @@ export default function DashboardPage() {
           confirmLabel: 'Sí, salir de la sala',
           variant: 'warning' as const,
         };
+      case 'switch-room':
+        return {
+          title: `¿Salir de "${pendingConfirm.fromRoom.name}" y cambiar de sala?`,
+          description: `Actualmente estás conectado en "${pendingConfirm.fromRoom.name}". Al confirmar, saldrás de esta reunión y entrarás a "${pendingConfirm.toRoom.name}".`,
+          secondaryNote:
+            'Tu micrófono y cámara se reconectarán en la nueva sala y el chat anterior quedará guardado.',
+          confirmLabel: `Sí, ir a ${pendingConfirm.toRoom.name}`,
+          variant: 'warning' as const,
+        };
+      case 'open-create-modal':
+        return {
+          title: `¿Salir de "${pendingConfirm.room.name}" para crear o unirte a otra sala?`,
+          description:
+            'Para evitar salidas accidentales, al confirmar cerrarás tu llamada actual y se abrirá el formulario para crear un canal o unirte por código.',
+          secondaryNote: 'Si prefieres continuar en esta llamada, presiona Cancelar.',
+          confirmLabel: 'Sí, salir y abrir',
+          variant: 'warning' as const,
+        };
+      case 'join-other-room':
+        return {
+          title: `¿Salir de "${pendingConfirm.room.name}" y unirte a otra sala?`,
+          description: `Estás en una reunión activa. Al confirmar saldrás de esta sala para unirte al código "${pendingConfirm.code}".`,
+          secondaryNote: 'El historial y configuración de esta sala permanecerán guardados.',
+          confirmLabel: 'Sí, salir y unirme',
+          variant: 'warning' as const,
+        };
       case 'delete-room':
         return {
           title: `¿Eliminar el canal "${pendingConfirm.room.name}"?`,
@@ -1281,7 +1364,7 @@ export default function DashboardPage() {
         activeRoomId={activeRoomId}
         currentUid={profile?.uid || ''}
         onSelectRoom={handleSelectRoom}
-        onOpenCreateModal={() => setCreateModalOpen(true)}
+        onOpenCreateModal={handleRequestOpenCreateModal}
       />
 
       {/* 3. MAIN WORKSPACE BODY */}
@@ -1308,14 +1391,14 @@ export default function DashboardPage() {
               });
             }
           }}
-          onJoinByCode={handleJoinChannel}
+          onJoinByCode={handleSidebarJoinByCode}
           onRequestDeleteRoom={(room) => setPendingConfirm({ type: 'delete-room', room })}
           onOpenManageRoom={(tab) => {
             setManageTab(tab);
             setManageOpen(true);
             if (tab === 'trash') void refreshTrash();
           }}
-          onOpenCreateChannel={() => setCreateModalOpen(true)}
+          onOpenCreateChannel={handleRequestOpenCreateModal}
         />
 
         <main className="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
@@ -1375,7 +1458,7 @@ export default function DashboardPage() {
                 setManageOpen(true);
                 if (tab === 'trash') void refreshTrash();
               }}
-              onOpenCreateChannel={() => setCreateModalOpen(true)}
+              onOpenCreateChannel={handleRequestOpenCreateModal}
               copiedInvite={copiedInvite}
               onCopyInvite={handleCopyInvite}
             />

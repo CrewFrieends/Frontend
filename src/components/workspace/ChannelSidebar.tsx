@@ -520,7 +520,7 @@ export default function ChannelSidebar({
               value={joinCode}
               onChange={(e) => setJoinCode(e.target.value)}
               placeholder="crew-xxxx"
-              className="w-full h-[36px] rounded-[5px] bg-[#1e1f22] pl-8 pr-2 text-[12.5px] text-white placeholder-[#9ca3b5] border border-white/[0.08] focus:border-[#5865f2] focus:outline-none"
+              className="w-full h-[38px] sm:h-[36px] rounded-[5px] bg-[#1e1f22] pl-8 pr-2 text-[16px] sm:text-[12.5px] text-white placeholder-[#9ca3b5] border border-white/[0.08] focus:border-[#5865f2] focus:outline-none"
             />
           </div>
           <button

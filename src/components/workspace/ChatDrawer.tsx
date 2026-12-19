@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { createPortal } from 'react-dom';
 import { ArrowDown, Hash, Loader2, Lock, Send, X } from 'lucide-react';
 import type { ChatMessage, DirectMessage, LiveParticipant } from '../../types/auth';
 
@@ -52,10 +53,69 @@ export default function ChatDrawer({
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
   const [hasNewBelow, setHasNewBelow] = useState(false);
+  const [isMobile, setIsMobile] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 639px)').matches
+      : false
+  );
+  const [mobileViewport, setMobileViewport] = useState<{ height: number; top: number } | null>(
+    null
+  );
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const listEndRef = useRef<HTMLDivElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const isNearBottomRef = useRef(true);
   const prevCountRef = useRef(0);
+
+  // Detect mobile viewport cleanly so mobile renders in a top-level Portal above z-40 headers
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 639px)');
+    const syncMobile = () => setIsMobile(mq.matches);
+    syncMobile();
+    mq.addEventListener?.('change', syncMobile);
+    return () => mq.removeEventListener?.('change', syncMobile);
+  }, []);
+
+  // Track visualViewport on mobile so opening the virtual keyboard NEVER breaks dimensions or hides Close
+  useEffect(() => {
+    if (!open || !isMobile || typeof window === 'undefined') {
+      setMobileViewport(null);
+      return;
+    }
+
+    const vv = window.visualViewport;
+    const updateViewport = () => {
+      if (vv) {
+        setMobileViewport({ height: Math.round(vv.height), top: Math.round(vv.offsetTop) });
+      } else {
+        setMobileViewport({ height: window.innerHeight, top: 0 });
+      }
+    };
+
+    updateViewport();
+    vv?.addEventListener('resize', updateViewport);
+    vv?.addEventListener('scroll', updateViewport);
+    window.addEventListener('resize', updateViewport);
+    return () => {
+      vv?.removeEventListener('resize', updateViewport);
+      vv?.removeEventListener('scroll', updateViewport);
+      window.removeEventListener('resize', updateViewport);
+    };
+  }, [open, isMobile]);
+
+  // Allow closing chat with Escape key
+  useEffect(() => {
+    if (!open) return;
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    document.addEventListener('keydown', handleEsc);
+    return () => document.removeEventListener('keydown', handleEsc);
+  }, [open, onClose]);
 
   const filteredDms = dmTarget
     ? directMessages.filter(
@@ -98,10 +158,16 @@ export default function ChatDrawer({
     isNearBottomRef.current = true;
     setHasNewBelow(false);
     listEndRef.current?.scrollIntoView({ behavior: 'auto' });
-    window.setTimeout(() => {
-      document.getElementById('crew-chat-input')?.focus();
+    // Avoid auto-opening mobile keyboard on open (focus close button on mobile, input on desktop)
+    const timer = window.setTimeout(() => {
+      if (isMobile) {
+        closeBtnRef.current?.focus();
+      } else {
+        document.getElementById('crew-chat-input')?.focus();
+      }
     }, 40);
-  }, [open, activeTab, activeSubchannel, dmTarget?.uid]);
+    return () => window.clearTimeout(timer);
+  }, [open, activeTab, activeSubchannel, dmTarget?.uid, isMobile]);
 
   if (!open) return null;
 
@@ -137,31 +203,45 @@ export default function ChatDrawer({
     }
   };
 
-  return (
+  const drawerNode = (
     <aside
+      role={isMobile ? 'dialog' : undefined}
+      aria-modal={isMobile ? true : undefined}
       aria-label="Panel de chat"
-      className="fixed inset-0 z-[70] sm:relative sm:inset-auto sm:z-auto w-full sm:w-[330px] h-[100dvh] sm:h-full flex flex-col bg-[#171b26] sm:bg-[#171b26]/98 border-l border-white/[0.08] shrink-0 animate-form-fade"
+      style={
+        isMobile && mobileViewport
+          ? {
+              height: `${mobileViewport.height}px`,
+              top: `${mobileViewport.top}px`,
+            }
+          : undefined
+      }
+      className={
+        isMobile
+          ? 'fixed left-0 right-0 z-[85] w-full h-[100dvh] flex flex-col bg-[#171b26] overflow-hidden shadow-[0_0_48px_rgba(0,0,0,0.85)]'
+          : 'relative w-[330px] h-full flex flex-col bg-[#171b26]/98 border-l border-white/[0.08] shrink-0 overflow-hidden animate-form-fade'
+      }
     >
-      {/* Header */}
-      <div className="px-4 py-3 border-b border-white/[0.08] flex items-center justify-between gap-2">
+      {/* Header (always visible & pinned at top) */}
+      <div className="px-3.5 sm:px-4 py-3 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] sm:pt-3 border-b border-white/[0.08] bg-[#121622] flex items-center justify-between gap-2 shrink-0">
         <div
           role="tablist"
           aria-label="Modo de chat"
-          className="flex items-center gap-1.5 rounded-[7px] bg-[#10131c] p-0.5 border border-white/[0.07]"
+          className="flex items-center gap-1.5 rounded-[7px] bg-[#10131c] p-0.5 border border-white/[0.07] min-w-0"
         >
           <button
             type="button"
             role="tab"
             aria-selected={activeTab === 'room'}
             onClick={() => onChangeTab('room')}
-            className={`px-2.5 py-1.5 rounded-[5px] text-[11.5px] font-semibold inline-flex items-center gap-1 transition cursor-pointer ${
+            className={`px-2.5 py-1.5 rounded-[5px] text-[11.5px] font-semibold inline-flex items-center gap-1 transition cursor-pointer min-w-0 ${
               activeTab === 'room'
                 ? 'bg-[#5865f2] text-white'
                 : 'text-slate-300 hover:text-white'
             }`}
           >
-            <Hash className="w-3.5 h-3.5" aria-hidden="true" />
-            <span className="max-w-[90px] truncate">{activeSubchannel}</span>
+            <Hash className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span className="max-w-[96px] truncate">{activeSubchannel}</span>
           </button>
 
           <button
@@ -169,30 +249,32 @@ export default function ChatDrawer({
             role="tab"
             aria-selected={activeTab === 'dm'}
             onClick={() => onChangeTab('dm')}
-            className={`px-2.5 py-1.5 rounded-[5px] text-[11.5px] font-semibold inline-flex items-center gap-1 transition cursor-pointer ${
+            className={`px-2.5 py-1.5 rounded-[5px] text-[11.5px] font-semibold inline-flex items-center gap-1 transition cursor-pointer shrink-0 ${
               activeTab === 'dm'
                 ? 'bg-[#5865f2] text-white'
                 : 'text-slate-300 hover:text-white'
             }`}
           >
-            <Lock className="w-3 h-3" aria-hidden="true" />
+            <Lock className="w-3 h-3 shrink-0" aria-hidden="true" />
             <span>Privado</span>
           </button>
         </div>
 
         <button
+          ref={closeBtnRef}
           type="button"
           onClick={onClose}
           aria-label="Cerrar panel de chat"
-          className="min-w-[28px] min-h-[28px] p-1.5 rounded-md text-slate-300 hover:text-white hover:bg-white/[0.08] transition cursor-pointer flex items-center justify-center"
+          className="min-w-[34px] min-h-[34px] px-2.5 sm:px-1.5 py-1.5 rounded-[7px] bg-white/[0.08] sm:bg-transparent hover:bg-white/[0.15] text-slate-100 sm:text-slate-300 hover:text-white transition cursor-pointer inline-flex items-center justify-center gap-1 text-[12px] font-semibold shrink-0"
         >
           <X className="w-4 h-4" aria-hidden="true" />
+          <span className="sm:hidden">Cerrar</span>
         </button>
       </div>
 
       {/* Subheader for DM recipient */}
       {activeTab === 'dm' && (
-        <div className="px-4 py-2 bg-[#1e2333] border-b border-white/[0.06] text-[11.5px] text-slate-200">
+        <div className="px-4 py-2 bg-[#1e2333] border-b border-white/[0.06] text-[11.5px] text-slate-200 shrink-0">
           {dmTarget ? (
             <span>
               Mensaje privado con <strong className="text-[#8f9ef0]">@{dmTarget.username}</strong>
@@ -212,7 +294,7 @@ export default function ChatDrawer({
         role="log"
         aria-label={activeTab === 'room' ? `Mensajes de #${activeSubchannel}` : 'Mensajes privados'}
         aria-live="polite"
-        className="flex-1 overflow-y-auto px-3.5 py-3 space-y-2.5"
+        className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3.5 py-3 space-y-2.5"
       >
         {/* US-11: Loading state & option to load older messages */}
         {activeTab === 'room' && loadingHistory && (
@@ -330,8 +412,11 @@ export default function ChatDrawer({
         </div>
       )}
 
-      {/* Composer */}
-      <form onSubmit={handleSubmit} className="p-3 border-t border-white/[0.08] bg-[#121620]">
+      {/* Composer (16px font on mobile prevents iOS Safari auto-zoom) */}
+      <form
+        onSubmit={handleSubmit}
+        className="p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] sm:pb-3 border-t border-white/[0.08] bg-[#121620] shrink-0"
+      >
         {error && (
           <p role="alert" className="mb-2 text-[11px] text-[#ff8088]">
             {error}
@@ -356,7 +441,7 @@ export default function ChatDrawer({
                     : 'Selecciona un destinatario...'
                   : `Mensaje en #${activeSubchannel}...`
             }
-            className="flex-1 min-w-0 h-[38px] rounded-[6px] bg-[#1e1f22] px-3 text-[12.5px] text-white placeholder-[#9ca3b5] border border-white/[0.08] focus:border-[#5865f2] focus:outline-none disabled:opacity-60"
+            className="flex-1 min-w-0 h-[40px] sm:h-[38px] rounded-[6px] bg-[#1e1f22] px-3 text-[16px] sm:text-[12.5px] text-white placeholder-[#9ca3b5] border border-white/[0.08] focus:border-[#5865f2] focus:outline-none disabled:opacity-60"
           />
           <button
             type="submit"
@@ -364,7 +449,7 @@ export default function ChatDrawer({
               sending || !draft.trim() || !roomConnected || (activeTab === 'dm' && !dmTarget)
             }
             aria-label="Enviar mensaje"
-            className="w-[38px] h-[38px] rounded-[6px] bg-[#5865f2] hover:bg-[#4c58db] disabled:opacity-50 text-white flex items-center justify-center transition cursor-pointer shrink-0"
+            className="w-[40px] h-[40px] sm:w-[38px] sm:h-[38px] rounded-[6px] bg-[#5865f2] hover:bg-[#4c58db] disabled:opacity-50 text-white flex items-center justify-center transition cursor-pointer shrink-0"
           >
             <Send className="w-4 h-4" aria-hidden="true" />
           </button>
@@ -372,4 +457,9 @@ export default function ChatDrawer({
       </form>
     </aside>
   );
+
+  if (isMobile && typeof document !== 'undefined') {
+    return createPortal(drawerNode, document.body);
+  }
+  return drawerNode;
 }
