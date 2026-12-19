@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { io, type Socket } from 'socket.io-client';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import ConfirmDialog from '../components/ConfirmDialog';
 import ChannelSidebar from '../components/workspace/ChannelSidebar';
 import ChatDrawer from '../components/workspace/ChatDrawer';
@@ -97,8 +97,15 @@ function formatCountdown(ms: number): string {
   return hours > 0 ? `${hours}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
 }
 
+interface DashboardNavState {
+  notice?: string;
+  noticeType?: 'info' | 'error';
+  openCreateModal?: boolean;
+}
+
 export default function DashboardPage() {
   const navigate = useNavigate();
+  const location = useLocation();
   const { roomId: routeRoomId } = useParams<{ roomId?: string }>();
   const { profile, getIdToken, loginWithGoogle, logout } = useAuth();
 
@@ -107,7 +114,7 @@ export default function DashboardPage() {
   const [trashRooms, setTrashRooms] = useState<StudyRoom[]>([]);
   const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
   const [activeSubchannel, setActiveSubchannel] = useState('general');
-  const [inCall, setInCall] = useState(true);
+  const [inCall, setInCall] = useState(Boolean(routeRoomId));
   const [pingStatus, setPingStatus] = useState<SystemPingResult | null>(null);
 
   // Realtime presence, messages, DMs & WebRTC ICE
@@ -163,6 +170,7 @@ export default function DashboardPage() {
   const remoteParticipantsRef = useRef<LiveParticipant[]>(remoteParticipants);
   const activeRoomIdRef = useRef<string | null>(activeRoomId);
   const routeRoomIdRef = useRef<string | undefined>(routeRoomId);
+  const navigateRef = useRef(navigate);
   const profileUid = profile?.uid || null;
 
   useEffect(() => {
@@ -186,6 +194,9 @@ export default function DashboardPage() {
   useEffect(() => {
     routeRoomIdRef.current = routeRoomId;
   }, [routeRoomId]);
+  useEffect(() => {
+    navigateRef.current = navigate;
+  }, [navigate]);
 
   const showToast = useCallback((text: string, type: 'info' | 'error' = 'info') => {
     setToast({ type, text });
@@ -196,9 +207,23 @@ export default function DashboardPage() {
     }
   }, []);
 
+  // Consume one-shot navigation state (e.g. toast or create modal after leaving a room -> /dashboard)
+  useEffect(() => {
+    const navState = location.state as DashboardNavState | null;
+    if (!navState?.notice && !navState?.openCreateModal) return;
+    if (navState.notice) {
+      showToast(navState.notice, navState.noticeType || 'info');
+    }
+    if (navState.openCreateModal) {
+      setCreateModalOpen(true);
+    }
+    navigateRef.current(location.pathname, { replace: true, state: null });
+  }, [location.pathname, location.state, showToast]);
+
   // Cleanly exits the active voice channel, shuts down mic/cam/WebRTC, and returns to neutral /dashboard URL
   const exitCurrentChannel = useCallback(
-    (notice?: string) => {
+    (notice?: string, options?: { openCreateModal?: boolean }) => {
+      activeRoomIdRef.current = null;
       setLoopbackTest(false);
       setInCall(false);
       setActiveRoomId(null);
@@ -211,13 +236,26 @@ export default function DashboardPage() {
       setUnreadChatCount(0);
       setRemainingMs(null);
       if (routeRoomIdRef.current) {
-        navigate('/dashboard', { replace: true });
+        navigateRef.current('/dashboard', {
+          replace: true,
+          state:
+            notice || options?.openCreateModal
+              ? ({
+                  notice,
+                  openCreateModal: Boolean(options?.openCreateModal),
+                } satisfies DashboardNavState)
+              : null,
+        });
+        return;
       }
       if (notice) {
         showToast(notice);
       }
+      if (options?.openCreateModal) {
+        setCreateModalOpen(true);
+      }
     },
-    [navigate, showToast]
+    [showToast]
   );
 
   const exitCurrentChannelRef = useRef(exitCurrentChannel);
@@ -287,9 +325,10 @@ export default function DashboardPage() {
 
         let nextRooms = loadedRooms;
         const targetRouteId = routeRoomIdRef.current?.trim() || null;
-        let initialSelectedId: string | null = loadedRooms[0]?.id || null;
+        // Never auto-enter a room when landing on neutral /dashboard (prevents auto-rejoin after leaving!)
+        let initialSelectedId: string | null = null;
 
-        // US-08: Direct link /salas/:roomId auto-joins and selects the requested room
+        // US-08: Direct link /salas/:roomId auto-joins and selects ONLY the explicitly requested room
         if (targetRouteId) {
           const alreadyMember = loadedRooms.find((r) => r.id === targetRouteId);
           if (alreadyMember) {
@@ -302,15 +341,18 @@ export default function DashboardPage() {
               initialSelectedId = joined.id;
               showToast(`Ingresaste a la sala "${joined.name}" por enlace directo.`);
             } catch (joinErr) {
-              initialSelectedId = loadedRooms[0]?.id || null;
+              initialSelectedId = null;
               if (active) {
-                showToast(
-                  joinErr instanceof Error
-                    ? joinErr.message
-                    : 'No fue posible abrir la sala del enlace.',
-                  'error'
-                );
-                navigate('/dashboard', { replace: true });
+                navigateRef.current('/dashboard', {
+                  replace: true,
+                  state: {
+                    notice:
+                      joinErr instanceof Error
+                        ? joinErr.message
+                        : 'No fue posible abrir la sala del enlace.',
+                    noticeType: 'error',
+                  } satisfies DashboardNavState,
+                });
               }
             }
           }
@@ -323,14 +365,16 @@ export default function DashboardPage() {
 
         if (initialSelectedId) {
           const selectedRoom = nextRooms.find((r) => r.id === initialSelectedId);
+          activeRoomIdRef.current = initialSelectedId;
           setActiveRoomId(initialSelectedId);
           setActiveSubchannel(
             selectedRoom?.subchannels?.find((s) => !s.deletedAt)?.name || 'general'
           );
           setInCall(selectedRoom ? selectedRoom.meetingStatus !== 'ended' : true);
-          if (targetRouteId !== initialSelectedId) {
-            navigate(`/salas/${encodeURIComponent(initialSelectedId)}`, { replace: true });
-          }
+        } else {
+          activeRoomIdRef.current = null;
+          setActiveRoomId(null);
+          setInCall(false);
         }
       })
       .catch((err) => {
@@ -345,15 +389,25 @@ export default function DashboardPage() {
     return () => {
       active = false;
     };
-  }, [profileUid, getIdToken, showToast, navigate]);
+  }, [profileUid, getIdToken, showToast]);
 
   // 2. React cleanly when browser URL /salas/:roomId changes (Back/Forward or direct link)
   useEffect(() => {
     if (!initialRoomsLoadedRef.current || !profileUid) return;
     if (!routeRoomId) {
       if (activeRoomIdRef.current) {
+        activeRoomIdRef.current = null;
+        setLoopbackTest(false);
         setActiveRoomId(null);
+        setActiveSubchannel('general');
         setInCall(false);
+        setRemoteParticipants([]);
+        setRoomMessages([]);
+        setPinnedUid(null);
+        setDmTarget(null);
+        setChatOpen(false);
+        setUnreadChatCount(0);
+        setRemainingMs(null);
       }
       return;
     }
@@ -363,6 +417,7 @@ export default function DashboardPage() {
 
     const existing = roomsRef.current.find((r) => r.id === cleanId);
     if (existing) {
+      activeRoomIdRef.current = existing.id;
       setActiveRoomId(existing.id);
       setActiveSubchannel(existing.subchannels?.find((s) => !s.deletedAt)?.name || 'general');
       setInCall(existing.meetingStatus !== 'ended');
@@ -381,6 +436,7 @@ export default function DashboardPage() {
             ? prev.map((r) => (r.id === joined.id ? joined : r))
             : [joined, ...prev]
         );
+        activeRoomIdRef.current = joined.id;
         setActiveRoomId(joined.id);
         setActiveSubchannel(joined.subchannels?.find((s) => !s.deletedAt)?.name || 'general');
         setInCall(joined.meetingStatus !== 'ended');
@@ -392,14 +448,14 @@ export default function DashboardPage() {
             err instanceof Error ? err.message : 'No fue posible abrir esa sala.',
             'error'
           );
-          navigate('/dashboard', { replace: true });
+          navigateRef.current('/dashboard', { replace: true });
         }
       });
 
     return () => {
       cancelled = true;
     };
-  }, [routeRoomId, profileUid, getIdToken, showToast, navigate]);
+  }, [routeRoomId, profileUid, getIdToken, showToast]);
 
   // 3. Auto-refresh rooms list silently when user returns to tab (zero manual reload!)
   useEffect(() => {
@@ -821,6 +877,7 @@ export default function DashboardPage() {
 
   const performSelectRoom = useCallback(
     (room: StudyRoom) => {
+      activeRoomIdRef.current = room.id;
       setActiveRoomId(room.id);
       const firstActiveSub = room.subchannels?.find((s) => !s.deletedAt)?.name || 'general';
       setActiveSubchannel(firstActiveSub);
@@ -828,9 +885,9 @@ export default function DashboardPage() {
       setPinnedUid(null);
       setDmTarget(null);
       setChatOpen(false);
-      navigate(`/salas/${encodeURIComponent(room.id)}`);
+      navigateRef.current(`/salas/${encodeURIComponent(room.id)}`);
     },
-    [navigate]
+    []
   );
 
   // Guard bubble click: if already in an active call, require exit confirmation first
@@ -856,10 +913,11 @@ export default function DashboardPage() {
     const token = await getIdToken();
     const created = await createRoom(token, payload);
     setRooms((prev) => [created, ...prev]);
+    activeRoomIdRef.current = created.id;
     setActiveRoomId(created.id);
     setActiveSubchannel(created.subchannels?.[0]?.name || 'general');
     setInCall(true);
-    navigate(`/salas/${encodeURIComponent(created.id)}`);
+    navigateRef.current(`/salas/${encodeURIComponent(created.id)}`);
     showToast(`Canal "${created.name}" creado (${created.id}).`);
   };
 
@@ -872,10 +930,11 @@ export default function DashboardPage() {
           ? prev.map((r) => (r.id === joined.id ? joined : r))
           : [joined, ...prev]
       );
+      activeRoomIdRef.current = joined.id;
       setActiveRoomId(joined.id);
       setActiveSubchannel(joined.subchannels?.find((s) => !s.deletedAt)?.name || 'general');
       setInCall(joined.meetingStatus !== 'ended');
-      navigate(`/salas/${encodeURIComponent(joined.id)}`);
+      navigateRef.current(`/salas/${encodeURIComponent(joined.id)}`);
       showToast(`Te uniste al canal "${joined.name}".`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'No fue posible unirse a la sala.', 'error');
@@ -968,9 +1027,10 @@ export default function DashboardPage() {
       const restored = await restoreRoom(token, roomId);
       setTrashRooms((prev) => prev.filter((r) => r.id !== roomId));
       setRooms((prev) => [restored, ...prev]);
+      activeRoomIdRef.current = restored.id;
       setActiveRoomId(restored.id);
       setInCall(true);
-      navigate(`/salas/${encodeURIComponent(restored.id)}`);
+      navigateRef.current(`/salas/${encodeURIComponent(restored.id)}`);
       showToast(`Canal "${restored.name}" restaurado desde la papelera.`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'No se pudo restaurar el canal.', 'error');
@@ -1012,8 +1072,9 @@ export default function DashboardPage() {
       }
 
       if (pendingConfirm.type === 'open-create-modal') {
-        exitCurrentChannel('Saliste de la reunión actual. Ahora puedes crear o unirte a otra sala.');
-        setCreateModalOpen(true);
+        exitCurrentChannel('Saliste de la reunión actual. Ahora puedes crear o unirte a otra sala.', {
+          openCreateModal: true,
+        });
         return;
       }
 
